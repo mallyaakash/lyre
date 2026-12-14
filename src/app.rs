@@ -53,6 +53,7 @@ pub struct LyreApp {
     dock_last_tick: Instant,
     prev_present_ids: HashSet<String>,
     prev_wireless_connected: HashMap<String, bool>,
+    low_battery_notified: HashMap<String, bool>,
 }
 
 impl LyreApp {
@@ -129,6 +130,7 @@ impl LyreApp {
             dock_last_tick: Instant::now(),
             prev_present_ids,
             prev_wireless_connected,
+            low_battery_notified: HashMap::new(),
         }
     }
 
@@ -629,6 +631,87 @@ impl LyreApp {
         }
     }
 
+    /// Updates the System Tray live icon (crimson dot when active mic is muted) + dynamic hover
+    /// tooltip, and fires a one-shot Windows Toast Notification when a wireless headset drops <= 15%.
+    fn update_tray_live_status_and_battery_alerts(&mut self) {
+        use crate::audio::EndpointDirection;
+
+        // 1. Determine whether the active microphone is muted
+        let active_mic_btn = self
+            .config
+            .buttons
+            .iter()
+            .find(|b| {
+                b.direction == EndpointDirection::Input
+                    && self.audio.is_device_active(&b.device_id, b.direction)
+            });
+        let mic_muted = if let Some(mic) = active_mic_btn {
+            self.audio.is_device_muted(&mic.device_id, mic.direction)
+        } else {
+            self.audio.are_inputs_muted()
+        };
+
+        // 2. Check wireless battery levels for low-battery alert (<= 15%, not charging, once per discharge cycle)
+        let mut active_out_title: Option<String> = None;
+        let mut active_out_battery: Option<(u8, bool)> = None;
+
+        for btn in &self.config.buttons {
+            let is_active = self.audio.is_device_active(&btn.device_id, btn.direction);
+            if btn.direction == EndpointDirection::Output && is_active {
+                active_out_title = Some(btn.title.clone());
+            }
+
+            if let Some(ws) = self.audio.get_device_wireless_status(&btn.device_id) {
+                if ws.is_wireless && ws.is_connected {
+                    if let Some(pct) = ws.battery_pct {
+                        if btn.direction == EndpointDirection::Output && is_active {
+                            active_out_battery = Some((pct, ws.is_charging));
+                        }
+                        // Deduplicate alert per device title (so Output + Mic of same headset don't double-alert)
+                        let key = btn.title.to_lowercase();
+                        let notified = self.low_battery_notified.entry(key).or_insert(false);
+                        if ws.is_charging || pct >= 25 {
+                            *notified = false;
+                        } else if pct <= 15 && !*notified {
+                            *notified = true;
+                            let msg = format!("{} battery is low ({}%)", btn.title, pct);
+                            self.editor.set_status_message(msg.clone());
+                            crate::tray::send_windows_toast_async(
+                                "Lyre — Low Headset Battery".to_string(),
+                                format!("{} is down to {}%. Plug in to charge.", btn.title, pct),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Build crisp dynamic tray tooltip & swap tray icon badge if mic mute state changed
+        if let Some(ref mut tray) = self.tray {
+            let mut parts = Vec::new();
+            if let Some(title) = active_out_title {
+                if let Some((pct, charging)) = active_out_battery {
+                    if charging {
+                        parts.push(format!("{} ({}% charging)", title, pct));
+                    } else {
+                        parts.push(format!("{} ({}%)", title, pct));
+                    }
+                } else {
+                    parts.push(title);
+                }
+            }
+            if mic_muted {
+                parts.push("MIC MUTED".to_string());
+            }
+            let tooltip = if parts.is_empty() {
+                "Lyre — Audio Switcher".to_string()
+            } else {
+                format!("Lyre — {}", parts.join(" · "))
+            };
+            tray.update_live_status(mic_muted, &tooltip);
+        }
+    }
+
     fn process_jump_list_commands(&mut self, ctx: &Context) {
         let cmds = self.jump_ipc.poll_commands();
         for cmd in cmds {
@@ -1003,6 +1086,7 @@ impl eframe::App for LyreApp {
         self.process_tray_commands(ctx);
         self.process_jump_list_commands(ctx);
         self.sync_jump_list_if_buttons_changed();
+        self.update_tray_live_status_and_battery_alerts();
 
         // 3. Intercept window close button (X): hide to System Tray unless Quit was explicitly requested
         if ctx.input(|i| i.viewport().close_requested()) {

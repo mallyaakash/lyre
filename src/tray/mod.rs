@@ -99,7 +99,11 @@ struct ActivePopupHolders {
 }
 
 pub struct TrayManager {
-    _tray_icon: TrayIcon,
+    tray_icon: TrayIcon,
+    normal_icon: Icon,
+    mic_muted_icon: Icon,
+    last_mic_muted: bool,
+    last_tooltip: String,
     _menu: Menu,
     _show_hide_item: MenuItem,
     always_on_top_item: CheckMenuItem,
@@ -112,7 +116,9 @@ pub struct TrayManager {
 
 impl TrayManager {
     pub fn new(initial_always_on_top: bool) -> Result<Self, String> {
-        let icon = load_embedded_tray_icon()?;
+        let normal_icon = load_embedded_tray_icon(false)?;
+        let mic_muted_icon = load_embedded_tray_icon(true)?;
+        let initial_tooltip = "Lyre — Audio Switcher".to_string();
 
         let menu = Menu::new();
         let show_hide_item = MenuItem::with_id(
@@ -147,8 +153,8 @@ impl TrayManager {
         .map_err(|e| format!("Failed to build tray context menu: {}", e))?;
 
         let tray_icon = TrayIconBuilder::new()
-            .with_tooltip("Lyre — Single-Click Audio Switcher")
-            .with_icon(icon)
+            .with_tooltip(&initial_tooltip)
+            .with_icon(normal_icon.clone())
             .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .build()
@@ -263,7 +269,11 @@ impl TrayManager {
         }));
 
         Ok(Self {
-            _tray_icon: tray_icon,
+            tray_icon,
+            normal_icon,
+            mic_muted_icon,
+            last_mic_muted: false,
+            last_tooltip: initial_tooltip,
             _menu: menu,
             _show_hide_item: show_hide_item,
             always_on_top_item,
@@ -273,6 +283,24 @@ impl TrayManager {
             rx,
             bridge,
         })
+    }
+
+    /// Updates the System Tray icon with a subtle crimson status dot when the active mic is muted,
+    /// and updates the hover tooltip only when the state/text actually changes.
+    pub fn update_live_status(&mut self, mic_muted: bool, tooltip: &str) {
+        if mic_muted != self.last_mic_muted {
+            self.last_mic_muted = mic_muted;
+            let icon = if mic_muted {
+                self.mic_muted_icon.clone()
+            } else {
+                self.normal_icon.clone()
+            };
+            let _ = self.tray_icon.set_icon(Some(icon));
+        }
+        if tooltip != self.last_tooltip {
+            self.last_tooltip = tooltip.to_string();
+            let _ = self.tray_icon.set_tooltip(Some(tooltip));
+        }
     }
 
     pub fn bind_window_and_context(&self, hwnd: isize, ctx: egui::Context) {
@@ -487,17 +515,98 @@ pub(crate) fn crop_transparent_logo_to_square(img: &image::DynamicImage) -> imag
     square
 }
 
-/// Loads `logo_bg.png` (transparent background, embedded at compile time) as a 64x64 RGBA `tray_icon::Icon`
-/// for the Windows Taskbar / System Tray notification area.
-pub fn load_embedded_tray_icon() -> Result<Icon, String> {
+/// Loads `logo_bg.png` (embedded at compile time) as a 64x64 RGBA `tray_icon::Icon`.
+/// When `mic_muted_dot` is `true`, composites a crisp anti-aliased crimson studio dot with
+/// a dark cutout halo in the bottom-right corner so muted-mic status is visible at 16x16.
+pub fn load_embedded_tray_icon(mic_muted_dot: bool) -> Result<Icon, String> {
     let bytes = include_bytes!("../../logo_bg.png");
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("Failed to decode embedded logo_bg.png: {}", e))?;
     let square = crop_transparent_logo_to_square(&img);
-    let resized = image::imageops::resize(&square, 64, 64, image::imageops::FilterType::Lanczos3);
+    let mut resized = image::imageops::resize(&square, 64, 64, image::imageops::FilterType::Lanczos3);
+
+    if mic_muted_dot {
+        draw_tray_crimson_dot(&mut resized);
+    }
+
     let (w, h) = resized.dimensions();
     Icon::from_rgba(resized.into_raw(), w, h)
         .map_err(|e| format!("Failed to construct tray Icon: {}", e))
+}
+
+/// Composites an anti-aliased crimson studio dot (`#EF4444`) with a dark obsidian cutout halo
+/// onto the bottom-right corner of a 64x64 tray RGBA bitmap.
+fn draw_tray_crimson_dot(img: &mut image::RgbaImage) {
+    let (w, h) = img.dimensions();
+    let cx = (w as f32) * 0.77;
+    let cy = (h as f32) * 0.77;
+    let outer_r = (w as f32) * 0.215; // dark cutout ring
+    let inner_r = (w as f32) * 0.16;  // crisp crimson studio dot
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= outer_r + 1.0 {
+                let outer_cov = (outer_r + 0.5 - dist).clamp(0.0, 1.0);
+                let inner_cov = (inner_r + 0.5 - dist).clamp(0.0, 1.0);
+
+                // Blend halo (#0D0F14) then crimson dot (#EF4444)
+                let dst = img.get_pixel(x, y).0;
+                let blend = |bg: [u8; 4], fg: [u8; 3], alpha: f32| -> [u8; 4] {
+                    let a = alpha.clamp(0.0, 1.0);
+                    let inv = 1.0 - a;
+                    let out_a = (a + (bg[3] as f32 / 255.0) * inv).clamp(0.0, 1.0);
+                    let r = (fg[0] as f32 * a + bg[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    let g = (fg[1] as f32 * a + bg[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    let b = (fg[2] as f32 * a + bg[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    [r, g, b, (out_a * 255.0).round() as u8]
+                };
+
+                let with_halo = blend(dst, [13, 15, 20], outer_cov);
+                let final_px = blend(with_halo, [239, 68, 68], inner_cov);
+                img.put_pixel(x, y, image::Rgba(final_px));
+            }
+        }
+    }
+}
+
+/// Sends a native Windows 10/11 Toast Notification asynchronously on a background thread
+/// (zero UI blocking, `CREATE_NO_WINDOW` so no console window ever flashes).
+pub fn send_windows_toast_async(title: String, body: String) {
+    let _ = std::thread::Builder::new()
+        .name("lyre-toast-notify".to_string())
+        .spawn(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let esc = |s: &str| {
+                s.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&apos;")
+            };
+            let title_xml = esc(&title);
+            let body_xml = esc(&body);
+            let app_id = jump_list::LYRE_APP_USER_MODEL_ID;
+
+            let ps_script = format!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+                 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+                 $xml = '<toast><visual><binding template=\"ToastGeneric\"><text>{title_xml}</text><text>{body_xml}</text></binding></visual></toast>'; \
+                 $doc = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+                 $doc.LoadXml($xml); \
+                 $toast = [Windows.UI.Notifications.ToastNotification]::new($doc); \
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{app_id}').Show($toast);"
+            );
+
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        });
 }
 
 /// Loads `logo.png` (logo with background, embedded at compile time) as a 64x64 RGBA `egui::IconData`
