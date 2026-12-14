@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
@@ -9,10 +10,22 @@ use serde::Deserialize;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Live wireless link & optional battery telemetry for a wireless audio device
+/// (e.g. SteelSeries Arctis Nova 7 2.4 GHz dongle or Bluetooth headset).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceWirelessStatus {
+    pub is_wireless: bool,
+    pub is_connected: bool,
+    pub battery_pct: Option<u8>,
+    pub is_charging: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SonarRedirectionState {
     pub active_output_device_id: Option<String>,
     pub active_input_device_id: Option<String>,
+    /// Map of lowercased Windows endpoint ID -> live wireless link / battery status.
+    pub wireless_statuses: HashMap<String, DeviceWirelessStatus>,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +63,8 @@ struct ClassicRedirectionItem {
     id: String,
     #[serde(rename = "deviceId")]
     device_id: String,
+    #[serde(rename = "isRunning", default)]
+    is_running: bool,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +73,49 @@ struct StreamRedirectionItem {
     stream_redirection_id: String,
     #[serde(rename = "deviceId")]
     device_id: String,
+    #[serde(rename = "isRunning", default)]
+    #[allow(dead_code)]
+    is_running: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ClassicVolumeSettingsResponse {
+    masters: Option<ClassicVolumeMasters>,
+    devices: Option<std::collections::HashMap<String, ClassicVolumeDeviceNode>>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClassicVolumeMasters {
+    classic: Option<ClassicVolumeState>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClassicVolumeDeviceNode {
+    classic: Option<ClassicVolumeState>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClassicVolumeState {
+    #[serde(default)]
+    muted: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct FallbackListsResponse {
+    #[serde(default)]
+    game: Vec<FallbackDeviceItem>,
+    #[serde(rename = "chatCapture", default)]
+    chat_capture: Vec<FallbackDeviceItem>,
+}
+
+#[derive(Deserialize, Default)]
+struct FallbackDeviceItem {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "isSteelseriesWirelessSupported", default)]
+    is_wireless_supported: bool,
+    #[serde(rename = "isSteelseriesWirelessConnected", default)]
+    is_wireless_connected: bool,
 }
 
 /// Returns `true` if an endpoint friendly name or button title refers to one of SteelSeries Sonar's
@@ -73,6 +131,7 @@ pub fn is_sonar_virtual_name(name: &str) -> bool {
 pub struct SonarBridge {
     cached_addr: Option<SocketAddr>,
     last_discovery_attempt: Option<Instant>,
+    cached_stream_mode: Option<(bool, Instant)>,
 }
 
 impl Default for SonarBridge {
@@ -86,6 +145,7 @@ impl SonarBridge {
         let mut bridge = Self {
             cached_addr: None,
             last_discovery_attempt: None,
+            cached_stream_mode: None,
         };
         let _ = bridge.ensure_addr();
         bridge
@@ -101,8 +161,11 @@ impl SonarBridge {
     }
 
     /// Checks whether SteelSeries GG is installed on this machine (`coreProps.json` exists).
+    /// Cached in a `OnceLock` so polling never performs filesystem syscalls on the UI thread.
     pub fn is_installed() -> bool {
-        Self::core_props_path().exists()
+        use std::sync::OnceLock;
+        static INSTALLED: OnceLock<bool> = OnceLock::new();
+        *INSTALLED.get_or_init(|| Self::core_props_path().exists())
     }
 
     /// Resolves and caches the local `127.0.0.1:<port>` address of SteelSeries Sonar's Kestrel web server.
@@ -112,27 +175,36 @@ impl SonarBridge {
             return Some(addr);
         }
 
-        let core_props_file = Self::core_props_path();
-        if !core_props_file.exists() {
+        if !Self::is_installed() {
             return None;
         }
 
         // Throttle re-discovery attempts if SteelSeries GG is installed but currently closed
         if let Some(last) = self.last_discovery_attempt {
-            if last.elapsed() < Duration::from_secs(4) {
+            if last.elapsed() < Duration::from_secs(8) {
                 return None;
             }
         }
         self.last_discovery_attempt = Some(Instant::now());
 
+        let core_props_file = Self::core_props_path();
         let raw = std::fs::read_to_string(&core_props_file).ok()?;
         let props: CoreProps = serde_json::from_str(&raw).ok()?;
         let gg_addr = props.gg_encrypted_address?;
-        if gg_addr.trim().is_empty() {
+        let gg_trimmed = gg_addr.trim();
+        if gg_trimmed.is_empty() {
             return None;
         }
 
-        let url = format!("https://{}/subApps", gg_addr.trim());
+        // Fast 25ms TCP liveness check before spawning curl.exe so we never block the UI thread
+        // when SteelSeries GG is installed on disk but not currently running.
+        if let Ok(gg_sock) = gg_trimmed.parse::<SocketAddr>() {
+            if TcpStream::connect_timeout(&gg_sock, Duration::from_millis(25)).is_err() {
+                return None;
+            }
+        }
+
+        let url = format!("https://{}/subApps", gg_trimmed);
         let output = Command::new("curl.exe")
             .args(["-s", "-k", "--max-time", "1", &url])
             .creation_flags(CREATE_NO_WINDOW)
@@ -146,7 +218,7 @@ impl SonarBridge {
         let root: SubAppsRoot = serde_json::from_slice(&output.stdout).ok()?;
         let sonar = root.sub_apps?.sonar?;
         let web_addr = sonar.metadata?.web_server_address?;
-        if web_addr.trim().is_empty() && !sonar.is_running {
+        if web_addr.trim().is_empty() || !sonar.is_running {
             return None;
         }
 
@@ -161,25 +233,35 @@ impl SonarBridge {
         Some(socket_addr)
     }
 
-    /// Executes a sub-millisecond HTTP/1.1 request against Sonar's local loopback Kestrel server.
-    /// If the cached port fails (e.g. SteelSeries GG restarted), invalidates the cache and retries once.
+    /// Executes an HTTP/1.1 request against Sonar's local loopback Kestrel server.
+    /// If the cached port is unreachable (e.g. SteelSeries GG restarted on a new port),
+    /// invalidates `cached_addr` and re-discovers while respecting the discovery throttle.
     fn request_http(&mut self, method: &str, path: &str) -> Option<(u16, String)> {
         let addr = self.ensure_addr()?;
         if let Some(res) = Self::send_raw_http(addr, method, path) {
             return Some(res);
         }
 
-        // Cached port may be stale after a SteelSeries GG restart; force re-discovery once
-        self.cached_addr = None;
-        self.last_discovery_attempt = None;
-        let new_addr = self.ensure_addr()?;
-        Self::send_raw_http(new_addr, method, path)
+        // Only invalidate cached_addr if the TCP port itself is no longer accepting connections
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(35)).is_err() {
+            self.cached_addr = None;
+            let new_addr = self.ensure_addr()?;
+            return Self::send_raw_http(new_addr, method, path);
+        }
+        None
     }
 
     fn send_raw_http(addr: SocketAddr, method: &str, path: &str) -> Option<(u16, String)> {
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        let is_put = method.eq_ignore_ascii_case("PUT");
+        let read_timeout = if is_put {
+            // PUT /classicRedirections/* tears down and opens WASAPI streams inside Sonar (~70-350ms)
+            Duration::from_millis(900)
+        } else {
+            Duration::from_millis(200)
+        };
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(60)).ok()?;
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(60)));
 
         let req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -187,10 +269,46 @@ impl SonarBridge {
         stream.write_all(req.as_bytes()).ok()?;
         stream.flush().ok()?;
 
-        let mut buf = Vec::with_capacity(1024);
-        stream.read_to_end(&mut buf).ok()?;
-        let text = String::from_utf8_lossy(&buf);
+        let mut buf = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 2048];
+        let mut expected_total_len: Option<usize> = None;
 
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if expected_total_len.is_none() {
+                        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let body_start = hdr_end + 4;
+                            let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let content_len = hdr_str
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if content_len > 0 {
+                                expected_total_len = Some(body_start + content_len);
+                            }
+                        }
+                    }
+                    if let Some(total) = expected_total_len {
+                        if buf.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let text = String::from_utf8_lossy(&buf);
         let (headers, body) = text.split_once("\r\n\r\n")?;
         let status_line = headers.lines().next()?;
         let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
@@ -202,17 +320,31 @@ impl SonarBridge {
         device_id.replace('{', "%7B").replace('}', "%7D")
     }
 
+    fn is_stream_mode(&mut self) -> Option<bool> {
+        match self.cached_stream_mode {
+            Some((mode_val, ts)) if ts.elapsed() < Duration::from_secs(15) => Some(mode_val),
+            _ => {
+                let (status, mode_body) = self.request_http("GET", "/mode")?;
+                if status != 200 {
+                    return None;
+                }
+                let is_stream = mode_body
+                    .trim_matches('"')
+                    .trim()
+                    .eq_ignore_ascii_case("stream");
+                self.cached_stream_mode = Some((is_stream, Instant::now()));
+                Some(is_stream)
+            }
+        }
+    }
+
     /// Queries SteelSeries Sonar for the currently active physical Output (`game` / `monitoring`)
     /// and Input (`mic`) redirection device IDs.
     /// Returns `None` if SteelSeries Sonar is not installed or not running.
     pub fn query_redirections(&mut self) -> Option<SonarRedirectionState> {
-        let (status, mode_body) = self.request_http("GET", "/mode")?;
-        if status != 200 {
-            return None;
-        }
-        let mode = mode_body.trim_matches('"').trim();
+        let is_stream_mode = self.is_stream_mode()?;
 
-        if mode.eq_ignore_ascii_case("stream") {
+        if is_stream_mode {
             let (st, body) = self.request_http("GET", "/streamRedirections")?;
             if st != 200 {
                 return None;
@@ -235,6 +367,7 @@ impl SonarBridge {
             return Some(SonarRedirectionState {
                 active_output_device_id: out_id,
                 active_input_device_id: in_id,
+                wireless_statuses: self.query_wireless_statuses(),
             });
         }
 
@@ -243,12 +376,41 @@ impl SonarBridge {
             return None;
         }
         let items: Vec<ClassicRedirectionItem> = serde_json::from_str(&body).ok()?;
-        let out_id = items
+        let game_id = items
             .iter()
             .find(|i| i.id == "game" && !i.device_id.is_empty())
-            .or_else(|| items.iter().find(|i| i.id == "media" && !i.device_id.is_empty()))
-            .or_else(|| items.iter().find(|i| i.id == "chat" && !i.device_id.is_empty()))
             .map(|i| i.device_id.clone());
+
+        // Self-healing check: keep `chat`, `media`, and `aux` synced to `game` so Plex/Chrome
+        // (`media`) or Discord (`chat`) can never silently drift onto another physical device.
+        if let Some(ref game_dev) = game_id {
+            let encoded_game = Self::encode_device_id(game_dev);
+            for ch in ["chat", "media", "aux"] {
+                let needs_sync = items
+                    .iter()
+                    .find(|i| i.id == ch)
+                    .map(|i| !i.device_id.eq_ignore_ascii_case(game_dev))
+                    .unwrap_or(false);
+                if needs_sync {
+                    let path = format!("/classicRedirections/{ch}/deviceId/{encoded_game}");
+                    let _ = self.request_http("PUT", &path);
+                }
+            }
+        }
+
+        let out_id = game_id
+            .or_else(|| {
+                items
+                    .iter()
+                    .find(|i| i.id == "media" && !i.device_id.is_empty())
+                    .map(|i| i.device_id.clone())
+            })
+            .or_else(|| {
+                items
+                    .iter()
+                    .find(|i| i.id == "chat" && !i.device_id.is_empty())
+                    .map(|i| i.device_id.clone())
+            });
         let in_id = items
             .iter()
             .find(|i| i.id == "mic" && !i.device_id.is_empty())
@@ -257,75 +419,211 @@ impl SonarBridge {
         Some(SonarRedirectionState {
             active_output_device_id: out_id,
             active_input_device_id: in_id,
+            wireless_statuses: self.query_wireless_statuses(),
         })
     }
 
+    /// Queries SteelSeries Sonar's `/fallbackSettings/lists` for live 2.4 GHz wireless link status
+    /// on supported wireless headsets (e.g. Arctis Nova 7 output & mic endpoints), and enriches
+    /// them with live battery percentage & charging state read directly from the USB dongle over
+    /// non-blocking Windows HID (`0xB0` status report).
+    fn query_wireless_statuses(&mut self) -> HashMap<String, DeviceWirelessStatus> {
+        let mut map = HashMap::new();
+        let Some((status, body)) = self.request_http("GET", "/fallbackSettings/lists") else {
+            return map;
+        };
+        if !(200..300).contains(&status) {
+            return map;
+        }
+        let Ok(lists) = serde_json::from_str::<FallbackListsResponse>(&body) else {
+            return map;
+        };
+
+        let hid_reading = crate::audio::hid_battery::query_steelseries_hid_battery();
+
+        for item in lists.game.into_iter().chain(lists.chat_capture.into_iter()) {
+            if item.is_wireless_supported && !item.id.is_empty() {
+                let (is_connected, battery_pct, is_charging) = match hid_reading {
+                    Some(hid) => (
+                        hid.is_connected,
+                        if hid.is_connected { hid.battery_pct } else { None },
+                        hid.is_connected && hid.is_charging,
+                    ),
+                    None => (item.is_wireless_connected, None, false),
+                };
+                map.insert(
+                    item.id.to_lowercase(),
+                    DeviceWirelessStatus {
+                        is_wireless: true,
+                        is_connected,
+                        battery_pct,
+                        is_charging,
+                    },
+                );
+            }
+        }
+        map
+    }
+
+    /// Ensures SteelSeries Sonar's internal Classic master and channel sliders (`game`, `chatRender`,
+    /// `media`, `aux`, `chatCapture`) are not muted so redirected audio is always audible.
+    pub fn ensure_classic_channels_unmuted(&mut self) {
+        let Some((status, body)) = self.request_http("GET", "/volumeSettings/classic") else {
+            return;
+        };
+        if !(200..300).contains(&status) {
+            return;
+        }
+        let Ok(settings) = serde_json::from_str::<ClassicVolumeSettingsResponse>(&body) else {
+            return;
+        };
+
+        if settings
+            .masters
+            .and_then(|m| m.classic)
+            .map(|c| c.muted)
+            .unwrap_or(false)
+        {
+            let _ = self.request_http("PUT", "/volumeSettings/classic/Master/Mute/false");
+        }
+
+        if let Some(devices) = settings.devices {
+            for role in ["game", "chatRender", "media", "aux", "chatCapture"] {
+                if devices
+                    .get(role)
+                    .and_then(|node| node.classic.as_ref())
+                    .map(|c| c.muted)
+                    .unwrap_or(false)
+                {
+                    let path = format!("/volumeSettings/classic/{role}/Mute/false");
+                    let _ = self.request_http("PUT", &path);
+                }
+            }
+        }
+    }
+
+    fn parse_classic_items_or_fetch(&mut self, body: &str) -> Vec<ClassicRedirectionItem> {
+        if let Ok(items) = serde_json::from_str::<Vec<ClassicRedirectionItem>>(body) {
+            return items;
+        }
+        if let Some((status, fresh_body)) = self.request_http("GET", "/classicRedirections") {
+            if (200..300).contains(&status) {
+                if let Ok(items) = serde_json::from_str::<Vec<ClassicRedirectionItem>>(&fresh_body) {
+                    return items;
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Redirects all SteelSeries Sonar Output channels (`game`, `chat`, `media`, `aux`, plus Streamer
-    /// `monitoring` if in stream mode) to `device_id`.
-    /// Returns `Ok(true)` if Sonar handled the switch, or `Ok(false)` if Sonar is not installed/running.
+    /// `monitoring` / `streaming` if in stream mode) to `device_id` and verifies all 4 channels
+    /// report `deviceId == device_id` and `isRunning == true`.
+    /// Returns `Ok(true)` only when all 4 classic output channels are verified active on `device_id`,
+    /// or `Ok(false)` if Sonar is not installed/running or failed to route any channel.
     pub fn redirect_output_device(&mut self, device_id: &str) -> Result<bool, String> {
         if self.ensure_addr().is_none() {
             return Ok(false);
         }
 
         let encoded = Self::encode_device_id(device_id);
-        let mut any_succeeded = false;
 
-        // Always update all 4 Classic channels so Game, Chat, Media, and Aux stay unified
+        // 1. Atomic bulk render switch
+        let bulk_path = format!("/classicRedirections/render/deviceId/{encoded}");
+        let mut items = if let Some((status, body)) = self.request_http("PUT", &bulk_path) {
+            if (200..300).contains(&status) {
+                self.parse_classic_items_or_fetch(&body)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        // 2. Verify all 4 classic output channels (`game`, `chat`, `media`, `aux`); retry individually
+        // if any channel did not switch or is not `isRunning == true`.
+        let mut all_four_verified = true;
         for channel in ["game", "chat", "media", "aux"] {
-            let path = format!("/classicRedirections/{channel}/deviceId/{encoded}");
-            if let Some((status, _)) = self.request_http("PUT", &path) {
-                if (200..300).contains(&status) {
-                    any_succeeded = true;
-                }
-            }
-        }
+            let ok_now = items
+                .iter()
+                .find(|i| i.id == channel)
+                .map(|i| i.device_id.eq_ignore_ascii_case(device_id) && i.is_running)
+                .unwrap_or(false);
 
-        // If user happens to have Sonar in Streamer mode, also redirect monitoring & streaming
-        if let Some((200, mode_body)) = self.request_http("GET", "/mode") {
-            if mode_body.trim_matches('"').eq_ignore_ascii_case("stream") {
-                for stream_ch in ["monitoring", "streaming"] {
-                    let path = format!("/streamRedirections/{stream_ch}/deviceId/{encoded}");
-                    if let Some((status, _)) = self.request_http("PUT", &path) {
-                        if (200..300).contains(&status) {
-                            any_succeeded = true;
-                        }
+            if !ok_now {
+                let ch_path = format!("/classicRedirections/{channel}/deviceId/{encoded}");
+                let ch_ok = if let Some((st, ch_body)) = self.request_http("PUT", &ch_path) {
+                    if (200..300).contains(&st) {
+                        serde_json::from_str::<ClassicRedirectionItem>(&ch_body)
+                            .map(|item| {
+                                item.device_id.eq_ignore_ascii_case(device_id) && item.is_running
+                            })
+                            .unwrap_or(true)
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if !ch_ok {
+                    all_four_verified = false;
                 }
             }
         }
 
-        Ok(any_succeeded)
+        // Fallback fresh verification check if an earlier per-channel retry left stale `items`
+        if all_four_verified && items.is_empty() {
+            items = self.parse_classic_items_or_fetch("");
+            all_four_verified = ["game", "chat", "media", "aux"].iter().all(|channel| {
+                items
+                    .iter()
+                    .find(|i| i.id == *channel)
+                    .map(|i| i.device_id.eq_ignore_ascii_case(device_id) && i.is_running)
+                    .unwrap_or(false)
+            });
+        }
+
+        // 3. If user has Sonar in Streamer mode, also redirect monitoring & streaming
+        if self.is_stream_mode() == Some(true) {
+            for stream_ch in ["monitoring", "streaming"] {
+                let path = format!("/streamRedirections/{stream_ch}/deviceId/{encoded}");
+                let _ = self.request_http("PUT", &path);
+            }
+        }
+
+        // 4. Ensure Sonar internal classic sliders aren't accidentally muted
+        self.ensure_classic_channels_unmuted();
+
+        Ok(all_four_verified)
     }
 
-    /// Redirects SteelSeries Sonar's Microphone channel (`mic`) to `device_id`.
-    /// Returns `Ok(true)` if Sonar handled the switch, or `Ok(false)` if Sonar is not installed/running.
+    /// Redirects SteelSeries Sonar's Microphone channel (`mic`) to `device_id`, verifies `isRunning`,
+    /// and ensures classic channels are unmuted.
+    /// Returns `Ok(true)` if Sonar verified the mic redirection, or `Ok(false)` if not running/failed.
     pub fn redirect_input_device(&mut self, device_id: &str) -> Result<bool, String> {
         if self.ensure_addr().is_none() {
             return Ok(false);
         }
 
         let encoded = Self::encode_device_id(device_id);
-        let mut any_succeeded = false;
+        let mut verified = false;
 
         let classic_path = format!("/classicRedirections/mic/deviceId/{encoded}");
-        if let Some((status, _)) = self.request_http("PUT", &classic_path) {
+        if let Some((status, body)) = self.request_http("PUT", &classic_path) {
             if (200..300).contains(&status) {
-                any_succeeded = true;
+                verified = serde_json::from_str::<ClassicRedirectionItem>(&body)
+                    .map(|item| item.device_id.eq_ignore_ascii_case(device_id) && item.is_running)
+                    .unwrap_or(true);
             }
         }
 
-        if let Some((200, mode_body)) = self.request_http("GET", "/mode") {
-            if mode_body.trim_matches('"').eq_ignore_ascii_case("stream") {
-                let stream_path = format!("/streamRedirections/mic/deviceId/{encoded}");
-                if let Some((status, _)) = self.request_http("PUT", &stream_path) {
-                    if (200..300).contains(&status) {
-                        any_succeeded = true;
-                    }
-                }
-            }
+        if self.is_stream_mode() == Some(true) {
+            let stream_path = format!("/streamRedirections/mic/deviceId/{encoded}");
+            let _ = self.request_http("PUT", &stream_path);
         }
 
-        Ok(any_succeeded)
+        self.ensure_classic_channels_unmuted();
+
+        Ok(verified)
     }
 }

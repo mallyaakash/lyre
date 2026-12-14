@@ -3,13 +3,14 @@ use std::time::{Duration, Instant};
 
 use egui::{Id, PointerButton, Pos2, Rect, Ui, Vec2};
 
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, EndpointDirection, SpectrumFrame};
 use crate::config::{AppConfig, ButtonConfig};
 use crate::ui::button_widget::{
-    compute_ellipsis_menu_rect, draw_audio_button, draw_drop_target_slot, ButtonVolumePopup,
-    ProportionalButtonMetrics,
+    compute_ellipsis_menu_rect, draw_audio_button, draw_compact_strip_button,
+    draw_drop_target_slot, ButtonVolumePopup, ProportionalButtonMetrics,
 };
 use crate::ui::icons::IconCache;
+use crate::ui::visualizers::VisualizerAnimState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GridEvent {
@@ -39,8 +40,25 @@ struct GridPointerTracker {
 #[derive(Debug, Clone, Default)]
 struct GridAnimState {
     vu_levels: HashMap<String, f32>,
+    viz_states: HashMap<String, VisualizerAnimState>,
     last_vu_tick: Option<Instant>,
     volume_popups: HashMap<String, (u32, bool, Instant)>,
+    animated_cell_rects: HashMap<String, Rect>,
+    animated_slot_rect: Option<Rect>,
+    last_grid_bounds: Option<Rect>,
+    last_columns: usize,
+}
+
+fn lerp_rect(from: Rect, to: Rect, alpha: f32) -> (Rect, f32) {
+    let t = alpha.clamp(0.0, 1.0);
+    let min = from.min + (to.min - from.min) * t;
+    let max = from.max + (to.max - from.max) * t;
+    let delta = (to.min - min).length().max((to.max - max).length());
+    if delta < 0.5 {
+        (to, 0.0)
+    } else {
+        (Rect::from_min_max(min, max), delta)
+    }
 }
 
 /// Triggers the brief scroll-wheel volume / middle-click mute HUD popup on a specific button card.
@@ -155,7 +173,7 @@ pub fn render_button_grid(
             i.pointer.button_pressed(PointerButton::Secondary),
             i.pointer.secondary_down(),
             i.pointer.button_released(PointerButton::Secondary),
-            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+            i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()),
             i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
             i.modifiers.alt,
             line_notches,
@@ -182,18 +200,20 @@ pub fn render_button_grid(
         return action;
     }
 
-    let cells = calculate_grid_cells(
-        available_rect,
-        config.window.columns,
-        config.buttons.len(),
-    );
+    let effective_cols = if config.window.compact_strip_mode {
+        config.buttons.len().max(1)
+    } else {
+        config.window.columns
+    };
+    let cells = calculate_grid_cells(available_rect, effective_cols, config.buttons.len());
 
     let mut triggered_event = GridEvent::None;
 
-    // 1. Handle Primary Press / Drag-to-Reorder / Release deterministically
+    // 1. Handle Primary Press / Drag-to-Reorder / Background Window Drag / Release deterministically
+    let screen_rect = ui.ctx().screen_rect();
     if primary_pressed {
         if let Some(pos) = interact_pos {
-            if available_rect.contains(pos) {
+            if available_rect.contains(pos) || screen_rect.contains(pos) {
                 if alt_held {
                     triggered_event = GridEvent::StartWindowDrag;
                 } else if let Some(hit_idx) = cells.iter().position(|r| r.contains(pos)) {
@@ -205,6 +225,8 @@ pub fn render_button_grid(
                     tracker.primary_pressed_btn_id = None;
                     tracker.primary_press_pos = None;
                     tracker.is_reordering = false;
+                    // Dragging the empty background / gap between cards moves the window
+                    triggered_event = GridEvent::StartWindowDrag;
                 }
             }
         }
@@ -216,13 +238,21 @@ pub fn render_button_grid(
             tracker.primary_press_pos,
             interact_pos,
         ) {
-            // Enter drag-to-reorder mode once pointer moves more than 12 pixels from press origin
-            if (curr_pos - origin).length() > 12.0 {
+            // Enter drag-to-reorder mode once pointer moves more than 8 pixels from press origin
+            if (curr_pos - origin).length() > 8.0 {
                 tracker.is_reordering = true;
             }
             if tracker.is_reordering {
                 if let Some(from_idx) = config.buttons.iter().position(|b| &b.id == drag_id) {
-                    if let Some(to_idx) = cells.iter().position(|r| r.contains(curr_pos)) {
+                    // Use floating card center + inner-core hysteresis so crossing cell edges never flickers
+                    let floating_center = curr_pos - tracker.drag_grab_offset;
+                    let target_slot = cells
+                        .iter()
+                        .position(|r| {
+                            let inner = r.shrink2(r.size() * 0.13);
+                            inner.contains(floating_center) || inner.contains(curr_pos)
+                        });
+                    if let Some(to_idx) = target_slot {
                         if from_idx != to_idx {
                             triggered_event = GridEvent::MoveButton {
                                 from: from_idx,
@@ -372,16 +402,18 @@ pub fn render_button_grid(
     let now = Instant::now();
     let dt = anim_state
         .last_vu_tick
-        .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.001, 0.12))
-        .unwrap_or(0.016);
+        .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.001, 0.08))
+        .unwrap_or(0.008);
     anim_state.last_vu_tick = Some(now);
 
+    let mut needs_immediate_repaint = tracker.is_reordering;
     let mut needs_fast_repaint = false;
-    if config.window.show_vu_meter {
+    // Skip COM VU polling while actively dragging a card so 100% of frame budget goes to 144/240 FPS GPU motion
+    if config.window.show_vu_meter && !tracker.is_reordering {
         for btn in &config.buttons {
             let raw_peak = audio.get_device_peak_level(&btn.device_id, btn.direction);
-            // Perceptual studio curve so moderate audio levels produce a lush, smooth background meter
-            let target = if raw_peak > 0.002 {
+            // Perceptual studio curve with 1.2% noise gate so idle microphone preamps don't trigger repaints
+            let target = if raw_peak > 0.012 {
                 raw_peak.powf(0.62).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -390,15 +422,15 @@ pub fn render_button_grid(
             let tau = if target > prev { 0.032 } else { 0.18 };
             let alpha = 1.0 - (-dt / tau).exp();
             let mut next = prev + (target - prev) * alpha;
-            if next < 0.003 && target == 0.0 {
+            if next < 0.005 && target == 0.0 {
                 next = 0.0;
             }
             anim_state.vu_levels.insert(btn.id.clone(), next);
-            if next > 0.004 || raw_peak > 0.002 {
+            if next > 0.005 || raw_peak > 0.012 {
                 needs_fast_repaint = true;
             }
         }
-    } else {
+    } else if !config.window.show_vu_meter {
         anim_state.vu_levels.clear();
     }
 
@@ -430,23 +462,58 @@ pub fn render_button_grid(
         }
     });
 
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(anim_id, anim_state));
+    // Compute smooth GPU-interpolated cell rects (`tau = 0.036s`) so displaced neighbor cards
+    // glide smoothly out of the way during drag-to-reorder and settle smoothly on release.
+    let bounds_changed = anim_state
+        .last_grid_bounds
+        .map(|prev| {
+            (prev.min - available_rect.min).length() > 1.5
+                || (prev.max - available_rect.max).length() > 1.5
+        })
+        .unwrap_or(true)
+        || anim_state.last_columns != effective_cols;
+    anim_state.last_grid_bounds = Some(available_rect);
+    anim_state.last_columns = effective_cols;
 
-    if needs_fast_repaint {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
-    } else if config.window.show_vu_meter && config.window.visible {
-        // Lightweight 100ms heartbeat when silent so the VU meter wakes up immediately when audio starts
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
-    }
+    let glide_alpha = if bounds_changed {
+        1.0
+    } else {
+        1.0 - (-dt / 0.036).exp()
+    };
 
     // 6. Draw all non-dragged buttons first, and render a drop-target slot + floating card for any dragged button
-    let mut dragged_render_info: Option<(&ButtonConfig, Rect, bool, bool, bool, f32, Option<ButtonVolumePopup>)> = None;
+    let viz_style = config.window.visualizer_style;
+    let time_s = ui.input(|i| i.time);
+    let mut needs_standby_repaint = false;
+    let live_fft = if config.window.show_vu_meter && viz_style.uses_fft_loopback() {
+        let f = audio.latest_spectrum_frame();
+        if f.is_live {
+            needs_fast_repaint = true;
+        }
+        f
+    } else {
+        SpectrumFrame::default()
+    };
 
-    for (bullet_btn, cell_rect) in config.buttons.iter().zip(cells.iter().copied()) {
+    let mut dragged_render_info: Option<(
+        &ButtonConfig,
+        Rect,
+        bool,
+        bool,
+        bool,
+        Option<crate::audio::DeviceWirelessStatus>,
+        f32,
+        VisualizerAnimState,
+        Option<ButtonVolumePopup>,
+    )> = None;
+
+    for (btn_idx, (bullet_btn, target_cell_rect)) in
+        config.buttons.iter().zip(cells.iter().copied()).enumerate()
+    {
         let is_active = audio.is_device_active(&bullet_btn.device_id, bullet_btn.direction);
         let is_muted = audio.is_device_muted(&bullet_btn.device_id, bullet_btn.direction);
         let is_present = audio.find_endpoint(&bullet_btn.device_id).is_some();
+        let wireless_status = audio.get_device_wireless_status(&bullet_btn.device_id);
         let is_pressed_this = primary_down
             && !tracker.is_reordering
             && tracker.primary_pressed_btn_id.as_deref() == Some(bullet_btn.id.as_str());
@@ -454,49 +521,135 @@ pub fn render_button_grid(
             && tracker.is_reordering
             && tracker.primary_pressed_btn_id.as_deref() == Some(bullet_btn.id.as_str());
         let vu_level = if config.window.show_vu_meter {
-            ui.ctx()
-                .data_mut(|d| d.get_temp::<GridAnimState>(anim_id))
-                .and_then(|s| s.vu_levels.get(&bullet_btn.id).copied())
-                .unwrap_or(0.0)
+            anim_state.vu_levels.get(&bullet_btn.id).copied().unwrap_or(0.0)
         } else {
             0.0
+        };
+        let is_active_output =
+            bullet_btn.direction == EndpointDirection::Output && is_active && !is_muted && is_present;
+        let target_spectrum = if !config.window.show_vu_meter || is_muted || !is_present {
+            SpectrumFrame::default()
+        } else if is_active_output && live_fft.is_live {
+            live_fft.clone()
+        } else if viz_style.uses_fft_loopback() && vu_level > 0.008 {
+            SpectrumFrame::synthesize_from_peak(vu_level, time_s, (btn_idx as f32) * 1.37 + 0.5)
+        } else {
+            SpectrumFrame::default()
+        };
+
+        // Advance per-button Hybrid Standby + Smooth Fade Envelope & Newtonian physics
+        let btn_viz_anim = {
+            let entry = anim_state
+                .viz_states
+                .entry(bullet_btn.id.clone())
+                .or_default();
+            if config.window.show_vu_meter {
+                entry.step(&target_spectrum, vu_level, is_active_output, dt);
+                if entry.is_active_signal {
+                    needs_fast_repaint = true;
+                } else if entry.is_visible() {
+                    needs_standby_repaint = true;
+                }
+            } else {
+                *entry = VisualizerAnimState::default();
+            }
+            entry.clone()
         };
         let popup = active_popups.get(&bullet_btn.id).copied();
 
         if is_being_dragged {
-            // Draw the recessed drop-target slot at the button's grid cell
-            draw_drop_target_slot(ui, cell_rect, &bullet_btn.color_hex, config.window.theme_mode);
+            let slot_rect = if let Some(prev_slot) = anim_state.animated_slot_rect {
+                let (next_slot, rem) = lerp_rect(prev_slot, target_cell_rect, glide_alpha);
+                if rem > 0.25 {
+                    needs_immediate_repaint = true;
+                }
+                next_slot
+            } else {
+                target_cell_rect
+            };
+            anim_state.animated_slot_rect = Some(slot_rect);
+
+            // Draw the recessed drop-target slot at the smoothly gliding grid cell
+            draw_drop_target_slot(ui, slot_rect, &bullet_btn.color_hex, config.window.theme_mode);
             dragged_render_info = Some((
                 bullet_btn,
-                cell_rect,
+                target_cell_rect,
                 is_active,
                 is_muted,
                 is_present,
+                wireless_status,
                 vu_level,
+                btn_viz_anim,
                 popup,
             ));
         } else {
-            draw_audio_button(
-                ui,
-                cell_rect,
-                bullet_btn,
-                is_active,
-                is_muted,
-                is_present,
-                is_pressed_this,
-                false,
-                vu_level,
-                popup,
-                config.window.theme_mode,
-                edit_mode,
-                icon_cache,
-            );
+            let prev_rect = anim_state
+                .animated_cell_rects
+                .get(&bullet_btn.id)
+                .copied()
+                .unwrap_or(target_cell_rect);
+            let (smooth_rect, rem) = lerp_rect(prev_rect, target_cell_rect, glide_alpha);
+            if rem > 0.25 {
+                needs_immediate_repaint = true;
+            }
+            anim_state
+                .animated_cell_rects
+                .insert(bullet_btn.id.clone(), smooth_rect);
+
+            if config.window.compact_strip_mode {
+                draw_compact_strip_button(
+                    ui,
+                    smooth_rect,
+                    bullet_btn,
+                    is_active,
+                    is_muted,
+                    is_present,
+                    wireless_status.as_ref(),
+                    is_pressed_this,
+                    false,
+                    vu_level,
+                    viz_style,
+                    &btn_viz_anim,
+                    popup,
+                    config.window.theme_mode,
+                    edit_mode,
+                    icon_cache,
+                );
+            } else {
+                draw_audio_button(
+                    ui,
+                    smooth_rect,
+                    bullet_btn,
+                    is_active,
+                    is_muted,
+                    is_present,
+                    wireless_status.as_ref(),
+                    is_pressed_this,
+                    false,
+                    vu_level,
+                    viz_style,
+                    &btn_viz_anim,
+                    popup,
+                    config.window.theme_mode,
+                    edit_mode,
+                    icon_cache,
+                );
+            }
         }
     }
 
-    // Draw the dragged button card on top, smoothly following the cursor
-    if let Some((drag_btn, cell_rect, is_active, is_muted, is_present, vu_level, popup)) =
-        dragged_render_info
+    // Draw the dragged button card on top on a dedicated foreground GPU layer, smoothly following the cursor
+    if let Some((
+        drag_btn,
+        cell_rect,
+        is_active,
+        is_muted,
+        is_present,
+        wireless_status,
+        vu_level,
+        drag_viz_anim,
+        popup,
+    )) = dragged_render_info
     {
         let floating_rect = if let Some(curr_pos) = interact_pos {
             let target_center = curr_pos - tracker.drag_grab_offset;
@@ -514,21 +667,66 @@ pub fn render_button_grid(
             cell_rect
         };
 
-        draw_audio_button(
-            ui,
-            floating_rect,
-            drag_btn,
-            is_active,
-            is_muted,
-            is_present,
-            false,
-            true,
-            vu_level,
-            popup,
-            config.window.theme_mode,
-            edit_mode,
-            icon_cache,
-        );
+        // Store the floating rect so on release the card smoothly glides into its final slot
+        anim_state
+            .animated_cell_rects
+            .insert(drag_btn.id.clone(), floating_rect);
+
+        if config.window.compact_strip_mode {
+            draw_compact_strip_button(
+                ui,
+                floating_rect,
+                drag_btn,
+                is_active,
+                is_muted,
+                is_present,
+                wireless_status.as_ref(),
+                false,
+                true,
+                vu_level,
+                viz_style,
+                &drag_viz_anim,
+                popup,
+                config.window.theme_mode,
+                edit_mode,
+                icon_cache,
+            );
+        } else {
+            draw_audio_button(
+                ui,
+                floating_rect,
+                drag_btn,
+                is_active,
+                is_muted,
+                is_present,
+                wireless_status.as_ref(),
+                false,
+                true,
+                vu_level,
+                viz_style,
+                &drag_viz_anim,
+                popup,
+                config.window.theme_mode,
+                edit_mode,
+                icon_cache,
+            );
+        }
+    } else {
+        anim_state.animated_slot_rect = None;
+    }
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(anim_id, anim_state));
+
+    if needs_immediate_repaint || needs_fast_repaint {
+        // Lock cleanly to native monitor VSync (60/120/144 Hz) with zero Windows timer jitter
+        ui.ctx().request_repaint();
+    } else if needs_standby_repaint && config.window.visible {
+        // Gentle low-CPU ambient drift (~22 FPS) while settled in calm standby
+        ui.ctx().request_repaint_after(Duration::from_millis(45));
+    } else if config.window.show_vu_meter && config.window.visible {
+        // Lightweight 100ms heartbeat when silent so the visualizer wakes up immediately when audio starts
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
 
     triggered_event
@@ -753,5 +951,25 @@ mod tests {
             });
         });
         assert_eq!(mute_event, GridEvent::ToggleMuteDevice(0));
+
+        // 3. Clicking/dragging in the gap between button cards -> StartWindowDrag
+        let gap_pos = Pos2::new((cells[0].right() + cells[1].left()) * 0.5, cells[0].center().y);
+        assert!(!cells[0].contains(gap_pos) && !cells[1].contains(gap_pos));
+        let mut raw_gap_press = egui::RawInput::default();
+        raw_gap_press.screen_rect = Some(bounds);
+        raw_gap_press.events.push(egui::Event::PointerMoved(gap_pos));
+        raw_gap_press.events.push(egui::Event::PointerButton {
+            pos: gap_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut drag_event = GridEvent::None;
+        let _ = ctx.run(raw_gap_press, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                drag_event = render_button_grid(ui, bounds, &cfg, &audio, false, &mut icon_cache);
+            });
+        });
+        assert_eq!(drag_event, GridEvent::StartWindowDrag);
     }
 }

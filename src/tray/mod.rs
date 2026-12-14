@@ -1,3 +1,4 @@
+pub mod jump_list;
 pub mod win32_window;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -449,7 +450,7 @@ impl TrayManager {
 
 /// Crops any outer transparent margin around an RGBA image and centers it inside a square
 /// transparent canvas with a subtle 2px breathing margin so the icon fills the taskbar/tray slot.
-fn crop_transparent_logo_to_square(img: &image::DynamicImage) -> image::RgbaImage {
+pub(crate) fn crop_transparent_logo_to_square(img: &image::DynamicImage) -> image::RgbaImage {
     let src = img.to_rgba8();
     let (w, h) = src.dimensions();
     let mut min_x = w;
@@ -500,16 +501,22 @@ pub fn load_embedded_tray_icon() -> Result<Icon, String> {
 }
 
 /// Loads `logo.png` (logo with background, embedded at compile time) as a 64x64 RGBA `egui::IconData`
-/// for the window title bar icon.
+/// for the window title bar icon. Cached in a `OnceLock` so secondary viewports never re-decode the PNG per frame.
 pub fn load_embedded_egui_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../../logo.png");
-    let img = image::load_from_memory(bytes).ok()?;
-    let resized = img.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
-    let rgba = resized.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    Some(egui::IconData {
-        rgba: rgba.into_raw(),
-        width,
-        height,
-    })
+    use std::sync::OnceLock;
+    static ICON_DATA: OnceLock<Option<egui::IconData>> = OnceLock::new();
+    ICON_DATA
+        .get_or_init(|| {
+            let bytes = include_bytes!("../../logo.png");
+            let img = image::load_from_memory(bytes).ok()?;
+            let resized = img.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
+            let rgba = resized.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            Some(egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            })
+        })
+        .clone()
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::audio::{AudioSnapshot, EndpointDirection};
 pub use schema::{
     format_hex_color, parse_hex_color, AppConfig, ButtonConfig, IconSource, PresetIcon, ThemeMode,
-    WindowState,
+    VisualizerStyle, WindowState,
 };
 
 /// Curated default accent palette for auto-seeded buttons.
@@ -328,7 +328,9 @@ mod tests {
                 is_default: true,
             }],
             default_output_id: Some("{0.0.0.00000000}.{1111}".to_string()),
+            default_output_comm_id: Some("{0.0.0.00000000}.{1111}".to_string()),
             default_input_id: Some("{0.0.1.00000000}.{3333}".to_string()),
+            default_input_comm_id: Some("{0.0.1.00000000}.{3333}".to_string()),
         };
 
         let mut cfg = AppConfig::default();

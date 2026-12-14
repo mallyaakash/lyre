@@ -1,9 +1,151 @@
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eConsole, EDataFlow, IMMDevice, IMMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::CLSCTX_ALL;
+
+/// Lazily-activated COM interface pointers and short-TTL telemetry values for a single audio endpoint (`device_id`).
+/// Eliminates repeated `IMMDevice::Activate` and cross-process `Audiodg.exe` RPC stalls on the UI thread.
+pub struct CachedEndpointHandles {
+    device: Option<IMMDevice>,
+    volume: RefCell<Option<IAudioEndpointVolume>>,
+    meter: RefCell<Option<IAudioMeterInformation>>,
+    volume_attempted: Cell<bool>,
+    meter_attempted: Cell<bool>,
+    cached_mute: Cell<Option<(bool, Instant)>>,
+    cached_volume: Cell<Option<(f32, Instant)>>,
+    cached_peak: Cell<Option<(f32, Instant)>>,
+}
+
+impl CachedEndpointHandles {
+    /// Looks up the `IMMDevice` handle once for `device_id`; `IAudioEndpointVolume` and
+    /// `IAudioMeterInformation` are activated lazily only if/when needed.
+    pub fn open(enumerator: &IMMDeviceEnumerator, device_id: &str) -> Self {
+        let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let device = unsafe { enumerator.GetDevice(windows_core::PCWSTR(wide.as_ptr())).ok() };
+        Self {
+            device,
+            volume: RefCell::new(None),
+            meter: RefCell::new(None),
+            volume_attempted: Cell::new(false),
+            meter_attempted: Cell::new(false),
+            cached_mute: Cell::new(None),
+            cached_volume: Cell::new(None),
+            cached_peak: Cell::new(None),
+        }
+    }
+
+    fn ensure_volume(&self) -> Option<IAudioEndpointVolume> {
+        if let Some(ref v) = *self.volume.borrow() {
+            return Some(v.clone());
+        }
+        if self.volume_attempted.get() {
+            return None;
+        }
+        self.volume_attempted.set(true);
+        let dev = self.device.as_ref()?;
+        let activated: Option<IAudioEndpointVolume> = unsafe { dev.Activate(CLSCTX_ALL, None).ok() };
+        *self.volume.borrow_mut() = activated.clone();
+        activated
+    }
+
+    fn ensure_meter(&self) -> Option<IAudioMeterInformation> {
+        if let Some(ref m) = *self.meter.borrow() {
+            return Some(m.clone());
+        }
+        if self.meter_attempted.get() {
+            return None;
+        }
+        self.meter_attempted.set(true);
+        let dev = self.device.as_ref()?;
+        let activated: Option<IAudioMeterInformation> = unsafe { dev.Activate(CLSCTX_ALL, None).ok() };
+        *self.meter.borrow_mut() = activated.clone();
+        activated
+    }
+
+    /// Invalidates cached mute state so the next query reads directly from COM.
+    pub fn invalidate_mute(&self) {
+        self.cached_mute.set(None);
+    }
+
+    /// Updates the cached mute state immediately in memory (0ms optimistic update).
+    pub fn set_cached_mute(&self, muted: bool) {
+        self.cached_mute.set(Some((muted, Instant::now())));
+    }
+
+    pub fn is_muted(&self) -> Option<bool> {
+        let now = Instant::now();
+        if let Some((val, ts)) = self.cached_mute.get() {
+            if now.saturating_duration_since(ts) < Duration::from_millis(500) {
+                return Some(val);
+            }
+        }
+        let vol = self.ensure_volume()?;
+        let val = unsafe { vol.GetMute().ok()?.as_bool() };
+        self.cached_mute.set(Some((val, now)));
+        Some(val)
+    }
+
+    pub fn set_mute(&self, mute: bool) -> Result<(), String> {
+        let vol = self
+            .ensure_volume()
+            .ok_or_else(|| "IAudioEndpointVolume unavailable".to_string())?;
+        unsafe {
+            vol.SetMute(BOOL::from(mute), std::ptr::null())
+                .map_err(|e| format!("IAudioEndpointVolume::SetMute failed: {}", e))?;
+        }
+        self.cached_mute.set(Some((mute, Instant::now())));
+        Ok(())
+    }
+
+    pub fn get_volume_scalar(&self) -> Option<f32> {
+        let now = Instant::now();
+        if let Some((val, ts)) = self.cached_volume.get() {
+            if now.saturating_duration_since(ts) < Duration::from_millis(250) {
+                return Some(val);
+            }
+        }
+        let vol = self.ensure_volume()?;
+        let val = unsafe { vol.GetMasterVolumeLevelScalar().ok()?.clamp(0.0, 1.0) };
+        self.cached_volume.set(Some((val, now)));
+        Some(val)
+    }
+
+    pub fn adjust_volume_scalar(&self, delta: f32) -> Result<f32, String> {
+        let current = self.get_volume_scalar().unwrap_or(0.5);
+        let current_pct = (current * 100.0).round();
+        let delta_pct = (delta * 100.0).round();
+        let target_pct = (current_pct + delta_pct).clamp(0.0, 100.0);
+        let clamped = target_pct / 100.0;
+
+        let vol = self
+            .ensure_volume()
+            .ok_or_else(|| "IAudioEndpointVolume unavailable".to_string())?;
+        unsafe {
+            vol.SetMasterVolumeLevelScalar(clamped, std::ptr::null())
+                .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {}", e))?;
+        }
+        self.cached_volume.set(Some((clamped, Instant::now())));
+        Ok(clamped)
+    }
+
+    pub fn get_peak_value(&self) -> Option<f32> {
+        let now = Instant::now();
+        if let Some((val, ts)) = self.cached_peak.get() {
+            if now.saturating_duration_since(ts) < Duration::from_millis(33) {
+                return Some(val);
+            }
+        }
+        let meter = self.ensure_meter()?;
+        let val = unsafe { meter.GetPeakValue().ok()?.clamp(0.0, 1.0) };
+        self.cached_peak.set(Some((val, now)));
+        Some(val)
+    }
+}
 
 /// Returns `true` if the current default endpoint (or all active endpoints) for `data_flow` is muted.
 pub fn is_direction_muted(enumerator: &IMMDeviceEnumerator, data_flow: EDataFlow) -> bool {

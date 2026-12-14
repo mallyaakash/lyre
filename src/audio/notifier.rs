@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{implement, PCWSTR};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl, DEVICE_STATE,
 };
@@ -87,9 +88,15 @@ impl IMMNotificationClient_Impl for AudioEndpointNotificationClient_Impl {
     fn OnPropertyValueChanged(
         &self,
         _pwstrdeviceid: &PCWSTR,
-        _key: &PROPERTYKEY,
+        key: &PROPERTYKEY,
     ) -> windows::core::Result<()> {
-        self.signal.notify_change();
+        // Only trigger a topology refresh when a device's FriendlyName actually changes.
+        // Windows MMDevAPI fires OnPropertyValueChanged continuously during normal audio
+        // streaming, peak meter queries, and volume adjustments; ignoring unrelated property
+        // keys prevents constant synchronous re-enumeration on the UI thread.
+        if key.fmtid == PKEY_Device_FriendlyName.fmtid && key.pid == PKEY_Device_FriendlyName.pid {
+            self.signal.notify_change();
+        }
         Ok(())
     }
 }

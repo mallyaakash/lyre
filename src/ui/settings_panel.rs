@@ -2,14 +2,14 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align2, CentralPanel, Color32, Context, CursorIcon, FontFamily, FontId, Frame as EguiFrame,
-    Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, Ui, Vec2, ViewportBuilder,
-    ViewportClass, ViewportCommand, ViewportId,
+    Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, TopBottomPanel, Ui, Vec2,
+    ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
 };
 
-use crate::audio::{AudioEngine, EndpointDirection};
+use crate::audio::{AudioEngine, EndpointDirection, SpectrumFrame};
 use crate::config::{
     format_hex_color, parse_hex_color, shorten_device_title, AppConfig, IconSource, PresetIcon,
-    ThemeMode, DEFAULT_COLOR_PALETTE,
+    ThemeMode, VisualizerStyle, DEFAULT_COLOR_PALETTE,
 };
 use crate::tray::win32_window::{
     compute_same_monitor_cursor_menu_pos, compute_same_monitor_dialog_pos,
@@ -17,6 +17,7 @@ use crate::tray::win32_window::{
 use crate::ui::grid::create_new_button_from_audio;
 use crate::ui::icons::IconCache;
 use crate::ui::theme::apply_theme;
+use crate::ui::visualizers::{draw_visualizer_background, VisualizerAnimState};
 
 /// Tracks the state of the custom **Linear / Raycast Matte Obsidian** right-click context window.
 #[derive(Debug, Clone)]
@@ -49,11 +50,23 @@ pub enum ContextMenuAction {
     ToggleTheme,
     ToggleLabels,
     ToggleVuMeter,
+    OpenVisualizerPicker,
     ToggleAlwaysOnTop,
     ToggleLaunchAtStartup,
+    ToggleCompactStrip,
+    ToggleMagneticSnap,
+    ToggleDockAutoHide,
+    ToggleWatchdog,
+    ToggleHideFromTaskbar,
     HideToTray,
     QuitApp,
 }
+
+const CONTEXT_MENU_WIDTH: f32 = 296.0;
+const CONTEXT_MENU_HEIGHT_WITH_BTN: f32 = 740.0;
+const CONTEXT_MENU_HEIGHT_NO_BTN: f32 = 580.0;
+const VISUALIZER_PICKER_WIDTH: f32 = 388.0;
+const VISUALIZER_PICKER_HEIGHT: f32 = 524.0;
 
 #[derive(Debug, Default)]
 pub struct EditorState {
@@ -61,15 +74,37 @@ pub struct EditorState {
     pub selected_button_idx: Option<usize>,
     /// Status banner message (e.g., last switched device or error).
     pub status_message: Option<String>,
+    /// Timestamp when `status_message` was set, used to auto-fade the toast overlay.
+    pub status_message_at: Option<Instant>,
     /// Cached initial position on the same monitor as the main window when the dialog opens.
     pub dialog_spawn_pos: Option<[f32; 2]>,
     /// Tracks whether the external viewport was already open on the previous frame.
     pub was_open: bool,
     /// Active custom Linear / Raycast Matte Obsidian right-click context window state.
     pub context_menu: Option<ContextMenuState>,
+    /// Whether the live-animated Visualizer Studio picker window is currently open.
+    pub visualizer_picker_open: bool,
+    /// Cached initial position on the same monitor for the Visualizer Studio picker.
+    pub visualizer_picker_pos: Option<[f32; 2]>,
+    /// Tracks whether the Visualizer Studio picker viewport was already open on the previous frame.
+    pub visualizer_picker_was_open: bool,
+    /// Per-frame VSync-smoothed physics state for the Visualizer Studio live preview cards.
+    pub visualizer_preview_anim: VisualizerAnimState,
+    /// Timestamp of the previous Visualizer Studio frame for exact `dt` calculation.
+    pub visualizer_preview_last_tick: Option<Instant>,
 }
 
 impl EditorState {
+    pub fn set_status_message(&mut self, msg: String) {
+        self.status_message = Some(msg);
+        self.status_message_at = Some(Instant::now());
+    }
+
+    pub fn clear_status_message(&mut self) {
+        self.status_message = None;
+        self.status_message_at = None;
+    }
+
     /// Opens the custom **Linear / Raycast Matte Obsidian** right-click context window
     /// right at the cursor on the same monitor as `main_hwnd`.
     pub fn open_context_menu(
@@ -78,11 +113,11 @@ impl EditorState {
         target_button_idx: Option<usize>,
         pixels_per_point: f32,
     ) {
-        let menu_w = 296.0;
+        let menu_w = CONTEXT_MENU_WIDTH;
         let menu_h = if target_button_idx.is_some() {
-            592.0
+            CONTEXT_MENU_HEIGHT_WITH_BTN
         } else {
-            416.0
+            CONTEXT_MENU_HEIGHT_NO_BTN
         };
         let spawn_pos = compute_same_monitor_cursor_menu_pos(
             main_hwnd.unwrap_or(0),
@@ -99,6 +134,18 @@ impl EditorState {
             had_focus: false,
             just_opened: true,
         });
+    }
+
+    /// Opens the live-animated **Visualizer Studio** picker centered on the same monitor as `main_hwnd`.
+    pub fn open_visualizer_picker(&mut self, main_hwnd: Option<isize>, pixels_per_point: f32) {
+        self.visualizer_picker_open = true;
+        self.visualizer_picker_was_open = false;
+        self.visualizer_picker_pos = compute_same_monitor_dialog_pos(
+            main_hwnd.unwrap_or(0),
+            VISUALIZER_PICKER_WIDTH,
+            VISUALIZER_PICKER_HEIGHT,
+            pixels_per_point,
+        );
     }
 }
 
@@ -566,7 +613,8 @@ pub fn pill_button(
     )
 }
 
-/// Custom-painted Linear / iOS style pill toggle switch (`true` / `false`).
+/// Custom-painted Linear / iOS style pill toggle switch (`true` / `false`), unified (`32×17`)
+/// across both the Customize Button dialog and the Quick Context Menu.
 fn draw_toggle_switch(
     ui: &mut Ui,
     value: &mut bool,
@@ -576,7 +624,8 @@ fn draw_toggle_switch(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        let switch_size = Vec2::new(34.0, 19.0);
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let switch_size = Vec2::new(32.0, 17.0);
         let (rect, resp) = ui.allocate_exact_size(switch_size, Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -586,7 +635,7 @@ fn draw_toggle_switch(
             changed = true;
         }
 
-        let rounding = Rounding::same(9.5);
+        let rounding = Rounding::same(8.5);
         let (track_bg, track_border) = if *value {
             (accent, accent)
         } else {
@@ -606,11 +655,11 @@ fn draw_toggle_switch(
         ui.painter()
             .rect_stroke(rect, rounding, Stroke::new(1.0, track_border));
 
-        let knob_r = 6.8;
+        let knob_r = 6.0;
         let knob_x = if *value {
-            rect.right() - 9.5
+            rect.right() - 8.5
         } else {
-            rect.left() + 9.5
+            rect.left() + 8.5
         };
         ui.painter().circle_filled(
             Pos2::new(knob_x, rect.center().y),
@@ -619,7 +668,7 @@ fn draw_toggle_switch(
         );
 
         let label_resp = ui.add(
-            egui::Label::new(RichText::new(label).size(12.5)).sense(Sense::click()),
+            egui::Label::new(RichText::new(label).size(12.0)).sense(Sense::click()),
         );
         if label_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -629,6 +678,132 @@ fn draw_toggle_switch(
             changed = true;
         }
     });
+    changed
+}
+
+/// Subtle 16px-tall centered vertical hairline divider for the top configuration toolbar.
+fn draw_toolbar_divider(ui: &mut Ui, theme_mode: ThemeMode) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 26.0), Sense::hover());
+    let col = match theme_mode {
+        ThemeMode::Dark => Color32::from_rgb(42, 46, 56),
+        ThemeMode::Light => Color32::from_rgb(212, 216, 226),
+    };
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [Pos2::new(x, rect.center().y - 8.0), Pos2::new(x, rect.center().y + 8.0)],
+        Stroke::new(1.0, col),
+    );
+}
+
+/// Unified 26px-tall segmented Columns stepper pill (`[ ⊞ Columns  −  N  + ]`).
+fn draw_columns_stepper(ui: &mut Ui, columns: &mut usize, theme_mode: ThemeMode) -> bool {
+    let mut changed = false;
+    let (bg, border, text_col, muted_col, btn_hover) = match theme_mode {
+        ThemeMode::Dark => (
+            Color32::from_rgb(21, 23, 28),
+            Color32::from_rgb(40, 44, 54),
+            Color32::from_rgb(240, 242, 248),
+            Color32::from_rgb(148, 154, 168),
+            Color32::from_rgb(36, 40, 50),
+        ),
+        ThemeMode::Light => (
+            Color32::from_rgb(244, 245, 249),
+            Color32::from_rgb(210, 214, 224),
+            Color32::from_rgb(20, 22, 28),
+            Color32::from_rgb(90, 95, 108),
+            Color32::from_rgb(224, 228, 238),
+        ),
+    };
+
+    let pill_w = 148.0;
+    let pill_h = 26.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+    let rounding = Rounding::same(6.5);
+    ui.painter().rect_filled(rect, rounding, bg);
+    ui.painter().rect_stroke(rect, rounding, Stroke::new(1.0, border));
+
+    draw_toolbar_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 13.0, rect.center().y),
+        ToolbarIcon::ColumnsGrid,
+        muted_col,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Cols",
+        FontId::new(11.8, FontFamily::Proportional),
+        muted_col,
+    );
+
+    let minus_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 78.0, rect.top() + 2.0),
+        Vec2::new(24.0, pill_h - 4.0),
+    );
+    let count_center = Pos2::new(rect.right() - 40.0, rect.center().y);
+    let plus_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 26.0, rect.top() + 2.0),
+        Vec2::new(24.0, pill_h - 4.0),
+    );
+
+    let minus_resp = ui
+        .interact(minus_rect, ui.id().with("cols_minus"), Sense::click())
+        .on_hover_text("Fewer buttons per row");
+    if minus_resp.hovered() && *columns > 1 {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(minus_rect, Rounding::same(4.5), btn_hover);
+    }
+    let minus_col = if *columns > 1 {
+        text_col
+    } else {
+        Color32::from_rgba_unmultiplied(muted_col.r(), muted_col.g(), muted_col.b(), 90)
+    };
+    ui.painter().text(
+        minus_rect.center(),
+        Align2::CENTER_CENTER,
+        "−",
+        FontId::new(13.0, FontFamily::Proportional),
+        minus_col,
+    );
+    if minus_resp.clicked() && *columns > 1 {
+        *columns -= 1;
+        changed = true;
+    }
+
+    ui.painter().text(
+        count_center,
+        Align2::CENTER_CENTER,
+        format!("{}", *columns),
+        FontId::new(12.2, FontFamily::Proportional),
+        text_col,
+    );
+
+    let plus_resp = ui
+        .interact(plus_rect, ui.id().with("cols_plus"), Sense::click())
+        .on_hover_text("More buttons per row");
+    if plus_resp.hovered() && *columns < 12 {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(plus_rect, Rounding::same(4.5), btn_hover);
+    }
+    let plus_col = if *columns < 12 {
+        text_col
+    } else {
+        Color32::from_rgba_unmultiplied(muted_col.r(), muted_col.g(), muted_col.b(), 90)
+    };
+    ui.painter().text(
+        plus_rect.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        FontId::new(13.0, FontFamily::Proportional),
+        plus_col,
+    );
+    if plus_resp.clicked() && *columns < 12 {
+        *columns += 1;
+        changed = true;
+    }
+
     changed
 }
 
@@ -645,15 +820,11 @@ pub fn render_top_config_bar(
 ) -> bool {
     let mut changed = false;
     let theme = config.window.theme_mode;
-    let muted_text = match theme {
-        ThemeMode::Dark => Color32::from_rgb(148, 154, 168),
-        ThemeMode::Light => Color32::from_rgb(90, 95, 108),
-    };
 
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
 
-        // ── 1. LEFT GROUP: Pin on Top (icon-only), Theme, Labels, Mute Outputs, Mute Inputs ──
+        // ── 1. LEFT GROUP: Pin on Top (icon-only), Theme, Labels, VU, Mute Outputs, Mute Inputs ──
         let is_pinned = config.window.always_on_top;
         let pin_tooltip = if is_pinned {
             "Always on Top: On (Click to unpin window)"
@@ -681,7 +852,7 @@ pub fn render_top_config_bar(
             ThemeMode::Dark => (ToolbarIcon::ThemeMoon, "Dark"),
             ThemeMode::Light => (ToolbarIcon::ThemeSun, "Light"),
         };
-        if pill_button_with_icon(ui, Some(theme_icon), theme_label, true, false, false, true, theme)
+        if pill_button_with_icon(ui, Some(theme_icon), theme_label, false, false, false, true, theme)
             .on_hover_text("Switch between Dark Mode (Matte Obsidian) and Light Mode")
             .clicked()
         {
@@ -734,6 +905,25 @@ pub fn render_top_config_bar(
             changed = true;
         }
 
+        // Compact Horizontal Strip Mode Toggle
+        let strip_on = config.window.compact_strip_mode;
+        if pill_button_with_icon(
+            ui,
+            Some(ToolbarIcon::ColumnsGrid),
+            "Strip",
+            strip_on,
+            strip_on,
+            false,
+            true,
+            theme,
+        )
+        .on_hover_text("Toggle Compact Horizontal Strip layout (super-slim single-row bar)")
+        .clicked()
+        {
+            config.window.compact_strip_mode = !config.window.compact_strip_mode;
+            changed = true;
+        }
+
         // Mute All Outputs (Speaker icon differentiates output mute from mic mute)
         let out_muted = audio.are_outputs_muted();
         let out_mute_label = if out_muted { "Out Muted" } else { "Mute Out" };
@@ -772,46 +962,14 @@ pub fn render_top_config_bar(
             let _ = audio.toggle_mute_inputs();
         }
 
-        ui.add_space(3.0);
-        ui.separator();
-        ui.add_space(3.0);
+        draw_toolbar_divider(ui, theme);
 
-        // ── 2. MIDDLE GROUP: Columns Stepper (Grid Icon + Columns − N +) ────────
-        let (grid_icon_rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 26.0), Sense::hover());
-        draw_toolbar_icon(
-            ui.painter(),
-            grid_icon_rect.center(),
-            ToolbarIcon::ColumnsGrid,
-            muted_text,
-        );
-        ui.label(RichText::new("Columns").size(12.0).color(muted_text));
-        if pill_button(ui, "−", false, false, theme)
-            .on_hover_text("Fewer buttons per row")
-            .clicked()
-            && config.window.columns > 1
-        {
-            config.window.columns -= 1;
-            changed = true;
-        }
-        ui.add_space(1.0);
-        ui.label(
-            RichText::new(format!("{}", config.window.columns))
-                .size(13.0)
-                .strong(),
-        );
-        ui.add_space(1.0);
-        if pill_button(ui, "+", false, false, theme)
-            .on_hover_text("More buttons per row")
-            .clicked()
-            && config.window.columns < 12
-        {
-            config.window.columns += 1;
+        // ── 2. MIDDLE GROUP: Unified Columns Stepper Pill ([ ⊞ Cols  −  N  + ]) ──
+        if draw_columns_stepper(ui, &mut config.window.columns, theme) {
             changed = true;
         }
 
-        ui.add_space(3.0);
-        ui.separator();
-        ui.add_space(3.0);
+        draw_toolbar_divider(ui, theme);
 
         // ── 3. RIGHT GROUP: Add Button & Minimalist Mode ─────────────────────────
         if pill_button_with_icon(
@@ -833,26 +991,24 @@ pub fn render_top_config_bar(
             changed = true;
         }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if pill_button_with_icon(
-                ui,
-                Some(ToolbarIcon::Minimalist),
-                "Minimalist",
-                false,
-                true,
-                false,
-                true,
-                theme,
-            )
-            .on_hover_text(
-                "Strip all window bars and show strictly the button grid.\n• Right-click anywhere for quick context window (Add Button, Mute All, etc.)\n• Drag buttons to reorder\n• Alt+Drag or Right-Drag to move window\n• Click ⋮ on any button to customize",
-            )
-            .clicked()
-            {
-                *enter_minimalist_requested = true;
-                changed = true;
-            }
-        });
+        if pill_button_with_icon(
+            ui,
+            Some(ToolbarIcon::Minimalist),
+            "Minimalist",
+            false,
+            true,
+            false,
+            true,
+            theme,
+        )
+        .on_hover_text(
+            "Strip all window bars and show strictly the button grid.\n• Drag empty space/gaps between cards (or Alt+Drag / Right-Drag) to move window\n• Drag cards to reorder\n• Right-click anywhere for Quick Actions menu\n• Click ⋮ on any card to customize",
+        )
+        .clicked()
+        {
+            *enter_minimalist_requested = true;
+            changed = true;
+        }
     });
 
     changed
@@ -861,6 +1017,18 @@ pub fn render_top_config_bar(
 /// Fixed dimensions for the Customize Button dialog (non-resizable).
 const CUSTOMIZE_DIALOG_WIDTH: f32 = 488.0;
 const CUSTOMIZE_DIALOG_HEIGHT: f32 = 656.0;
+
+pub fn button_editor_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("lyre_external_button_editor_viewport")
+}
+
+pub fn context_menu_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("lyre_context_menu_viewport")
+}
+
+pub fn visualizer_picker_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("lyre_visualizer_picker_viewport")
+}
 
 /// Renders the per-button customization dialog inside an **independent native OS viewport**
 /// (`ctx.show_viewport_immediate`) positioned on the **same monitor** as the main app window.
@@ -913,7 +1081,7 @@ pub fn render_button_editor_modal(
     let total_buttons = config.buttons.len();
     let theme = config.window.theme_mode;
 
-    let viewport_id = ViewportId::from_hash_of("lyre_external_button_editor_viewport");
+    let viewport_id = button_editor_viewport_id();
     let mut viewport_builder = ViewportBuilder::default()
         .with_title(format!("Lyre — Customize Button #{}", idx + 1))
         .with_inner_size([dialog_w, dialog_h])
@@ -939,7 +1107,9 @@ pub fn render_button_editor_modal(
     };
 
     ctx.show_viewport_immediate(viewport_id, viewport_builder, |vp_ctx, class| {
-        apply_theme(vp_ctx, theme);
+        if just_opened || vp_ctx.style().visuals.dark_mode != (theme == ThemeMode::Dark) {
+            apply_theme(vp_ctx, theme);
+        }
 
         // Lock window to fixed non-resizable dimensions
         if just_opened {
@@ -976,7 +1146,7 @@ pub fn render_button_editor_modal(
             .rounding(Rounding::same(10.0))
             .inner_margin(Margin::symmetric(12.0, 10.0));
 
-        let render_contents = |ui: &mut Ui| {
+        let mut render_contents = |ui: &mut Ui| {
             ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 9.0);
                 let btn = &mut config.buttons[idx];
@@ -1101,6 +1271,17 @@ pub fn render_button_editor_modal(
                                 }
                             }
                         });
+
+                    ui.add_space(4.0);
+                    if draw_toggle_switch(
+                        ui,
+                        &mut btn.auto_switch_on_connect,
+                        "Auto-Switch When Connected / Powered On",
+                        accent_color,
+                        theme,
+                    ) {
+                        changed = true;
+                    }
                 });
 
                 // =========================================================================
@@ -1117,7 +1298,7 @@ pub fn render_button_editor_modal(
                     ui.add_space(2.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Title:").size(12.5));
+                        ui.label(RichText::new("Title:").size(12.0));
                         let resp = ui.add_sized(
                             [ui.available_width(), 24.0],
                             egui::TextEdit::singleline(&mut btn.title),
@@ -1128,7 +1309,8 @@ pub fn render_button_editor_modal(
                     });
 
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
                         if draw_toggle_switch(
                             ui,
                             &mut btn.show_label,
@@ -1138,7 +1320,6 @@ pub fn render_button_editor_modal(
                         ) {
                             changed = true;
                         }
-                        ui.add_space(14.0);
                         if draw_toggle_switch(
                             ui,
                             &mut btn.badge_enabled,
@@ -1164,15 +1345,19 @@ pub fn render_button_editor_modal(
 
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Accent Color:").size(12.5));
+                        ui.label(RichText::new("Accent Color:").size(12.0));
                         let mut rgb = parse_hex_color(&btn.color_hex).unwrap_or([0x3B, 0x82, 0xF6]);
                         if ui.color_edit_button_srgb(&mut rgb).changed() {
                             btn.color_hex = format_hex_color(rgb);
                             changed = true;
                         }
-                        ui.monospace(RichText::new(&btn.color_hex).size(12.0));
+                        ui.monospace(RichText::new(&btn.color_hex).size(11.8));
 
                         ui.add_space(4.0);
+                        let sel_ring_col = match theme {
+                            ThemeMode::Dark => Color32::WHITE,
+                            ThemeMode::Light => Color32::from_rgb(24, 26, 34),
+                        };
                         for &swatch_hex in &DEFAULT_COLOR_PALETTE {
                             if let Some([r, g, b]) = parse_hex_color(swatch_hex) {
                                 let c = Color32::from_rgb(r, g, b);
@@ -1188,7 +1373,7 @@ pub fn render_button_editor_modal(
                                     ui.painter().rect_stroke(
                                         rect.expand(1.5),
                                         7.0,
-                                        Stroke::new(1.8, Color32::WHITE),
+                                        Stroke::new(1.8, sel_ring_col),
                                     );
                                 }
                                 if resp.clicked() {
@@ -1278,77 +1463,75 @@ pub fn render_button_editor_modal(
                         }
                     }
                 });
+            });
+        };
 
-                // =========================================================================
-                // SECTION 4: BOTTOM ACTION BAR
-                // =========================================================================
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+        let mut render_footer = |ui: &mut Ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
 
+                if pill_button_with_icon(
+                    ui,
+                    Some(ToolbarIcon::ArrowLeft),
+                    "Move Left",
+                    false,
+                    false,
+                    false,
+                    idx > 0,
+                    theme,
+                )
+                .clicked()
+                    && idx > 0
+                {
+                    move_delta = -1;
+                }
+
+                if pill_button_with_icon(
+                    ui,
+                    Some(ToolbarIcon::ArrowRight),
+                    "Move Right",
+                    false,
+                    false,
+                    false,
+                    idx + 1 < total_buttons,
+                    theme,
+                )
+                .clicked()
+                    && idx + 1 < total_buttons
+                {
+                    move_delta = 1;
+                }
+
+                if pill_button_with_icon(
+                    ui,
+                    Some(ToolbarIcon::Trash),
+                    "Delete Button",
+                    false,
+                    false,
+                    true,
+                    true,
+                    theme,
+                )
+                .clicked()
+                {
+                    delete_requested = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if pill_button_with_icon(
                         ui,
-                        Some(ToolbarIcon::ArrowLeft),
-                        "Move Left",
-                        false,
-                        false,
-                        false,
-                        idx > 0,
-                        theme,
-                    )
-                    .clicked()
-                        && idx > 0
-                    {
-                        move_delta = -1;
-                    }
-
-                    if pill_button_with_icon(
-                        ui,
-                        Some(ToolbarIcon::ArrowRight),
-                        "Move Right",
-                        false,
-                        false,
-                        false,
-                        idx + 1 < total_buttons,
-                        theme,
-                    )
-                    .clicked()
-                        && idx + 1 < total_buttons
-                    {
-                        move_delta = 1;
-                    }
-
-                    if pill_button_with_icon(
-                        ui,
-                        Some(ToolbarIcon::Trash),
-                        "Delete Button",
-                        false,
-                        false,
+                        Some(ToolbarIcon::Check),
+                        "Done",
                         true,
                         true,
+                        false,
+                        true,
                         theme,
                     )
                     .clicked()
                     {
-                        delete_requested = true;
+                        close_dialog = true;
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pill_button_with_icon(
-                            ui,
-                            Some(ToolbarIcon::Check),
-                            "Done",
-                            true,
-                            true,
-                            false,
-                            true,
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            close_dialog = true;
-                        }
-                    });
                 });
             });
         };
@@ -1357,11 +1540,24 @@ pub fn render_button_editor_modal(
             let mut open = true;
             egui::Window::new(format!("Customize Button #{}", idx + 1))
                 .open(&mut open)
-                .show(vp_ctx, render_contents);
+                .show(vp_ctx, |ui| {
+                    render_contents(ui);
+                    ui.add_space(6.0);
+                    render_footer(ui);
+                });
             if !open {
                 close_dialog = true;
             }
         } else {
+            TopBottomPanel::bottom("lyre_editor_footer")
+                .frame(
+                    EguiFrame::none()
+                        .fill(card_bg)
+                        .stroke(Stroke::new(1.0, card_border))
+                        .inner_margin(Margin::symmetric(14.0, 9.0)),
+                )
+                .show(vp_ctx, render_footer);
+
             CentralPanel::default()
                 .frame(
                     EguiFrame::none()
@@ -1370,12 +1566,19 @@ pub fn render_button_editor_modal(
                 )
                 .show(vp_ctx, render_contents);
         }
+
+        if close_dialog || delete_requested {
+            vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
     });
 
     if close_dialog {
         editor.selected_button_idx = None;
         editor.was_open = false;
         editor.dialog_spawn_pos = None;
+        ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Close);
     }
 
     if delete_requested {
@@ -1383,6 +1586,8 @@ pub fn render_button_editor_modal(
         editor.selected_button_idx = None;
         editor.was_open = false;
         editor.dialog_spawn_pos = None;
+        ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Close);
         changed = true;
     } else if move_delta != 0 {
         let new_idx =
@@ -1800,11 +2005,15 @@ pub fn render_context_menu_viewport(
     }
 
     let has_target_btn = menu_state.target_button_idx.is_some();
-    let menu_w = 296.0;
-    let menu_h = if has_target_btn { 592.0 } else { 416.0 };
+    let menu_w = CONTEXT_MENU_WIDTH;
+    let menu_h = if has_target_btn {
+        CONTEXT_MENU_HEIGHT_WITH_BTN
+    } else {
+        CONTEXT_MENU_HEIGHT_NO_BTN
+    };
     let theme = config.window.theme_mode;
 
-    let viewport_id = ViewportId::from_hash_of("lyre_context_menu_viewport");
+    let viewport_id = context_menu_viewport_id();
     let viewport_builder = ViewportBuilder::default()
         .with_title("Lyre — Quick Context Menu")
         .with_decorations(false)
@@ -1827,6 +2036,11 @@ pub fn render_context_menu_viewport(
     let vu_meter_shown = config.window.show_vu_meter;
     let always_on_top = config.window.always_on_top;
     let launch_at_startup = config.window.launch_at_startup;
+    let compact_strip_mode = config.window.compact_strip_mode;
+    let magnetic_snap = config.window.magnetic_snap;
+    let dock_auto_hide = config.window.dock_auto_hide;
+    let watchdog_enabled = config.window.watchdog_enabled;
+    let hide_from_taskbar = config.window.hide_from_taskbar;
 
     let target_btn_info = menu_state.target_button_idx.and_then(|idx| {
         config.buttons.get(idx).map(|b| {
@@ -1839,7 +2053,9 @@ pub fn render_context_menu_viewport(
     });
 
     ctx.show_viewport_immediate(viewport_id, viewport_builder, |vp_ctx, _class| {
-        apply_theme(vp_ctx, theme);
+        if just_opened || vp_ctx.style().visuals.dark_mode != (theme == ThemeMode::Dark) {
+            apply_theme(vp_ctx, theme);
+        }
 
         if just_opened {
             vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
@@ -1896,91 +2112,110 @@ pub fn render_context_menu_viewport(
                     .inner_margin(Margin::symmetric(10.0, 9.0)),
             )
             .show(vp_ctx, |ui| {
-                // Subtle 1px top-edge specular rim line on the context window
-                let full_rect = ui.max_rect();
+                // Subtle 1px top-edge specular rim along the actual outer window border (never inside content)
                 if theme == ThemeMode::Dark {
-                    ui.painter().line_segment(
+                    let outer_rect = vp_ctx.screen_rect();
+                    vp_ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("lyre_ctx_menu_rim"),
+                    )).line_segment(
                         [
-                            Pos2::new(full_rect.left() + 8.0, full_rect.top() + 0.5),
-                            Pos2::new(full_rect.right() - 8.0, full_rect.top() + 0.5),
+                            Pos2::new(outer_rect.left() + 10.0, outer_rect.top() + 1.0),
+                            Pos2::new(outer_rect.right() - 10.0, outer_rect.top() + 1.0),
                         ],
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
                     );
                 }
 
-                // ── Top Header Bar (Draggable + Close '×' Pill) ────────────────────
-                ui.horizontal(|ui| {
-                    if let Some((_, ref title, dir, accent, is_active, is_muted)) = target_btn_info
-                    {
-                        let dot_col = if is_muted {
-                            Color32::from_rgb(239, 68, 68)
-                        } else if is_active {
-                            Color32::from_rgb(34, 197, 94)
+                // ── Top Header Bar (Vertically-centered Title, Pill Tag & Close '×') ──
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some((_, ref title, dir, accent, is_active, is_muted)) =
+                            target_btn_info
+                        {
+                            let dot_col = if is_muted {
+                                Color32::from_rgb(239, 68, 68)
+                            } else if is_active {
+                                Color32::from_rgb(34, 197, 94)
+                            } else {
+                                accent
+                            };
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 4.0, dot_col);
+                            ui.label(
+                                RichText::new(shorten_device_title(title))
+                                    .size(12.2)
+                                    .strong(),
+                            );
+                            let dir_tag = match dir {
+                                EndpointDirection::Output => "OUT",
+                                EndpointDirection::Input => "MIC",
+                            };
+                            let (tag_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(30.0, 16.0), Sense::hover());
+                            let tag_bg = if theme == ThemeMode::Dark {
+                                Color32::from_rgb(28, 31, 40)
+                            } else {
+                                Color32::from_rgb(232, 235, 244)
+                            };
+                            ui.painter()
+                                .rect_filled(tag_rect, Rounding::same(4.0), tag_bg);
+                            ui.painter().text(
+                                tag_rect.center(),
+                                Align2::CENTER_CENTER,
+                                dir_tag,
+                                FontId::new(9.5, FontFamily::Proportional),
+                                section_label_col,
+                            );
                         } else {
-                            accent
-                        };
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 4.2, dot_col);
-                        ui.label(
-                            RichText::new(shorten_device_title(title))
-                                .size(12.5)
-                                .strong(),
-                        );
-                        let dir_tag = match dir {
-                            EndpointDirection::Output => "OUT",
-                            EndpointDirection::Input => "MIC",
-                        };
-                        ui.label(
-                            RichText::new(dir_tag)
-                                .size(9.5)
-                                .strong()
-                                .color(section_label_col),
-                        );
-                    } else {
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            dot_rect.center(),
-                            3.6,
-                            Color32::from_rgb(59, 130, 246),
-                        );
-                        ui.label(
-                            RichText::new("LYRE QUICK ACTIONS")
-                                .size(10.5)
-                                .strong()
-                                .color(section_label_col),
-                        );
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (close_rect, close_resp) =
-                            ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::click());
-                        if close_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            ui.painter().rect_filled(
-                                close_rect,
-                                Rounding::same(5.0),
-                                if theme == ThemeMode::Dark {
-                                    Color32::from_rgb(34, 38, 48)
-                                } else {
-                                    Color32::from_rgb(226, 230, 240)
-                                },
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_rect.center(),
+                                3.6,
+                                Color32::from_rgb(59, 130, 246),
+                            );
+                            ui.label(
+                                RichText::new("LYRE QUICK ACTIONS")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(section_label_col),
                             );
                         }
-                        ui.painter().text(
-                            close_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "×",
-                            FontId::new(14.0, FontFamily::Proportional),
-                            section_label_col,
-                        );
-                        if close_resp.clicked() {
-                            should_close = true;
-                        }
-                    });
-                });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (close_rect, close_resp) =
+                                ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::click());
+                            if close_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    close_rect,
+                                    Rounding::same(5.0),
+                                    if theme == ThemeMode::Dark {
+                                        Color32::from_rgb(34, 38, 48)
+                                    } else {
+                                        Color32::from_rgb(226, 230, 240)
+                                    },
+                                );
+                            }
+                            ui.painter().text(
+                                close_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "×",
+                                FontId::new(14.0, FontFamily::Proportional),
+                                section_label_col,
+                            );
+                            if close_resp.clicked() {
+                                should_close = true;
+                            }
+                        });
+                    },
+                );
 
                 ui.add_space(6.0);
 
@@ -1995,7 +2230,7 @@ pub fn render_context_menu_viewport(
                     group_frame.show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
 
-                        let switch_badge = if is_active { "ACTIVE" } else { "Switch" };
+                        let switch_badge = if is_active { "Active" } else { "Switch" };
                         if draw_context_action_row(
                             ui,
                             "Switch Active Device",
@@ -2079,9 +2314,9 @@ pub fn render_context_menu_viewport(
 
                     if draw_context_action_row(
                         ui,
-                        "+ Add New Audio Button…",
-                        Some("New"),
-                        Some(default_accent),
+                        "Add New Audio Button…",
+                        Some("+ New"),
+                        None,
                         false,
                         theme,
                     )
@@ -2178,7 +2413,7 @@ pub fn render_context_menu_viewport(
 
                     if draw_context_toggle_row(
                         ui,
-                        "Studio VU Background Meter",
+                        "Audio Visualizer",
                         vu_meter_shown,
                         Color32::from_rgb(34, 197, 94),
                         None,
@@ -2187,6 +2422,21 @@ pub fn render_context_menu_viewport(
                     .clicked()
                     {
                         chosen_action = ContextMenuAction::ToggleVuMeter;
+                    }
+
+                    let style_pill = format!("{} ▸", config.window.visualizer_style.display_name());
+                    if draw_context_action_row(
+                        ui,
+                        "Visualizer Style…",
+                        Some(&style_pill),
+                        None,
+                        false,
+                        theme,
+                    )
+                    .clicked()
+                    {
+                        chosen_action = ContextMenuAction::OpenVisualizerPicker;
+                        should_close = true;
                     }
 
                     if draw_context_toggle_row(
@@ -2200,6 +2450,71 @@ pub fn render_context_menu_viewport(
                     .clicked()
                     {
                         chosen_action = ContextMenuAction::ToggleAlwaysOnTop;
+                    }
+
+                    if draw_context_toggle_row(
+                        ui,
+                        "Compact Horizontal Strip",
+                        compact_strip_mode,
+                        default_accent,
+                        None,
+                        theme,
+                    )
+                    .clicked()
+                    {
+                        chosen_action = ContextMenuAction::ToggleCompactStrip;
+                    }
+
+                    if draw_context_toggle_row(
+                        ui,
+                        "Magnetic Edge Snapping",
+                        magnetic_snap,
+                        default_accent,
+                        None,
+                        theme,
+                    )
+                    .clicked()
+                    {
+                        chosen_action = ContextMenuAction::ToggleMagneticSnap;
+                    }
+
+                    if draw_context_toggle_row(
+                        ui,
+                        "Dock / Auto-Hide on Edge",
+                        dock_auto_hide,
+                        default_accent,
+                        None,
+                        theme,
+                    )
+                    .clicked()
+                    {
+                        chosen_action = ContextMenuAction::ToggleDockAutoHide;
+                    }
+
+                    if draw_context_toggle_row(
+                        ui,
+                        "Auto-Switch Watchdog",
+                        watchdog_enabled,
+                        Color32::from_rgb(34, 197, 94),
+                        None,
+                        theme,
+                    )
+                    .clicked()
+                    {
+                        chosen_action = ContextMenuAction::ToggleWatchdog;
+                    }
+
+                    if draw_context_toggle_row(
+                        ui,
+                        "Hide from Taskbar (Tray Only)",
+                        hide_from_taskbar,
+                        default_accent,
+                        None,
+                        theme,
+                    )
+                    .clicked()
+                    {
+                        chosen_action = ContextMenuAction::ToggleHideFromTaskbar;
                     }
 
                     if draw_context_toggle_row(
@@ -2234,10 +2549,18 @@ pub fn render_context_menu_viewport(
                     }
                 });
             });
+
+        if should_close {
+            vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
     });
 
     if should_close {
         editor.context_menu = None;
+        ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd_to(viewport_id, ViewportCommand::Close);
+        ctx.request_repaint();
     } else {
         menu_state.just_opened = false;
         editor.context_menu = Some(menu_state);
@@ -2313,21 +2636,13 @@ fn draw_context_action_row(
             .rect_stroke(rect, rounding, Stroke::new(1.0, hover_border));
     }
 
-    let mut text_x = rect.left() + 8.0;
-    if let Some(dot_color) = accent_dot {
-        ui.painter().circle_filled(
-            Pos2::new(rect.left() + 11.0, rect.center().y),
-            3.5,
-            dot_color,
-        );
-        text_x = rect.left() + 21.0;
-    }
-
+    // Keep every row label strictly aligned on the same left column (`left + 8.0`);
+    // render any status/accent dot neatly inside the right pill badge.
     ui.painter().text(
-        Pos2::new(text_x, rect.center().y),
+        Pos2::new(rect.left() + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(12.2, FontFamily::Proportional),
+        FontId::new(12.0, FontFamily::Proportional),
         text_col,
     );
 
@@ -2336,20 +2651,36 @@ fn draw_context_action_row(
         let galley = ui
             .painter()
             .layout_no_wrap(badge.to_string(), font.clone(), badge_fg);
-        let bw = galley.size().x + 10.0;
+        let dot_extra = if accent_dot.is_some() { 10.0 } else { 0.0 };
+        let bw = galley.size().x + 10.0 + dot_extra;
         let badge_rect = Rect::from_center_size(
             Pos2::new(rect.right() - bw * 0.5 - 6.0, rect.center().y),
-            Vec2::new(bw, 17.0),
+            Vec2::new(bw, 16.0),
         );
         ui.painter()
             .rect_filled(badge_rect, Rounding::same(4.0), badge_bg);
-        ui.painter().text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            badge,
-            font,
-            badge_fg,
-        );
+        if let Some(dot_color) = accent_dot {
+            ui.painter().circle_filled(
+                Pos2::new(badge_rect.left() + 7.0, badge_rect.center().y),
+                3.0,
+                dot_color,
+            );
+            ui.painter().text(
+                Pos2::new(badge_rect.left() + 13.5, badge_rect.center().y),
+                Align2::LEFT_CENTER,
+                badge,
+                font,
+                badge_fg,
+            );
+        } else {
+            ui.painter().text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                badge,
+                font,
+                badge_fg,
+            );
+        }
     }
 
     resp
@@ -2402,14 +2733,14 @@ fn draw_context_toggle_row(
         Pos2::new(rect.left() + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(12.2, FontFamily::Proportional),
+        FontId::new(12.0, FontFamily::Proportional),
         text_col,
     );
 
-    // Inline Linear pill toggle switch on the right
+    // Unified 32×17 Linear pill toggle switch on the right
     let switch_rect = Rect::from_center_size(
-        Pos2::new(rect.right() - 21.0, rect.center().y),
-        Vec2::new(30.0, 16.0),
+        Pos2::new(rect.right() - 22.0, rect.center().y),
+        Vec2::new(32.0, 17.0),
     );
     let (track_bg, track_border) = if active {
         (active_accent, active_accent)
@@ -2426,27 +2757,27 @@ fn draw_context_toggle_row(
         }
     };
     ui.painter()
-        .rect_filled(switch_rect, Rounding::same(8.0), track_bg);
+        .rect_filled(switch_rect, Rounding::same(8.5), track_bg);
     ui.painter()
-        .rect_stroke(switch_rect, Rounding::same(8.0), Stroke::new(1.0, track_border));
+        .rect_stroke(switch_rect, Rounding::same(8.5), Stroke::new(1.0, track_border));
 
     let knob_x = if active {
-        switch_rect.right() - 8.0
+        switch_rect.right() - 8.5
     } else {
-        switch_rect.left() + 8.0
+        switch_rect.left() + 8.5
     };
     ui.painter().circle_filled(
         Pos2::new(knob_x, switch_rect.center().y),
-        5.6,
+        6.0,
         Color32::WHITE,
     );
 
     if let Some(badge) = shortcut_badge {
-        let font = FontId::new(9.8, FontFamily::Proportional);
+        let font = FontId::new(10.0, FontFamily::Proportional);
         let galley = ui
             .painter()
             .layout_no_wrap(badge.to_string(), font.clone(), badge_fg);
-        let bw = galley.size().x + 9.0;
+        let bw = galley.size().x + 10.0;
         let badge_rect = Rect::from_center_size(
             Pos2::new(switch_rect.left() - bw * 0.5 - 6.0, rect.center().y),
             Vec2::new(bw, 16.0),
@@ -2510,10 +2841,24 @@ fn draw_context_footer_button(
         }
         ThemeMode::Light => {
             if destructive {
+                if resp.hovered() {
+                    (
+                        Color32::from_rgba_unmultiplied(220, 38, 38, 34),
+                        Color32::from_rgb(220, 38, 38),
+                        Color32::from_rgb(185, 28, 28),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(220, 38, 38, 16),
+                        Color32::from_rgba_unmultiplied(220, 38, 38, 105),
+                        Color32::from_rgb(200, 30, 30),
+                    )
+                }
+            } else if resp.hovered() {
                 (
-                    Color32::from_rgba_unmultiplied(220, 38, 38, 18),
-                    Color32::from_rgba_unmultiplied(220, 38, 38, 110),
-                    Color32::from_rgb(200, 30, 30),
+                    Color32::from_rgb(236, 239, 247),
+                    Color32::from_rgb(188, 194, 210),
+                    Color32::from_rgb(16, 18, 24),
                 )
             } else {
                 (
@@ -2533,8 +2878,518 @@ fn draw_context_footer_button(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::new(11.8, FontFamily::Proportional),
+        FontId::new(12.0, FontFamily::Proportional),
         text_col,
+    );
+
+    resp
+}
+
+/// Renders the standalone **Linear / Raycast Matte Obsidian — Visualizer Studio** picker window
+/// with live 60 FPS animated previews of all 5 real-time audio visualizers.
+/// Returns `true` if `config.window.visualizer_style` or `config.window.show_vu_meter` changed.
+pub fn render_visualizer_picker_viewport(
+    ctx: &egui::Context,
+    config: &mut AppConfig,
+    audio: &AudioEngine,
+    editor: &mut EditorState,
+) -> bool {
+    if !editor.visualizer_picker_open {
+        return false;
+    }
+
+    let viewport_id = visualizer_picker_viewport_id();
+    let theme = config.window.theme_mode;
+    let first_frame = !editor.visualizer_picker_was_open;
+    let spawn_pos = editor.visualizer_picker_pos;
+
+    let mut builder = ViewportBuilder::default()
+        .with_title("Lyre — Visualizer Studio")
+        .with_inner_size([VISUALIZER_PICKER_WIDTH, VISUALIZER_PICKER_HEIGHT])
+        .with_min_inner_size([VISUALIZER_PICKER_WIDTH, VISUALIZER_PICKER_HEIGHT])
+        .with_max_inner_size([VISUALIZER_PICKER_WIDTH, VISUALIZER_PICKER_HEIGHT])
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_always_on_top()
+        .with_taskbar(false);
+
+    if let Some([x, y]) = spawn_pos {
+        builder = builder.with_position([x, y]);
+    }
+
+    let mut changed = false;
+    let mut should_close = false;
+
+    // Pick a vibrant accent color from the user's active output button (or signature cyan-teal)
+    let preview_accent_rgb = config
+        .buttons
+        .iter()
+        .find(|b| audio.is_device_active(&b.device_id, b.direction))
+        .and_then(|b| parse_hex_color(&b.color_hex))
+        .unwrap_or([34, 211, 238]);
+    let preview_accent = Color32::from_rgb(
+        preview_accent_rgb[0],
+        preview_accent_rgb[1],
+        preview_accent_rgb[2],
+    );
+
+    let live_fft = audio.latest_spectrum_frame();
+    let is_live_audio = live_fft.is_live;
+
+    let now = Instant::now();
+    let preview_dt = editor
+        .visualizer_preview_last_tick
+        .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
+        .unwrap_or(0.016);
+    editor.visualizer_preview_last_tick = Some(now);
+
+    let mut preview_anim = editor.visualizer_preview_anim.clone();
+
+    ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
+        if first_frame || vp_ctx.style().visuals.dark_mode != (theme == ThemeMode::Dark) {
+            apply_theme(vp_ctx, theme);
+        }
+
+        if first_frame {
+            if let Some([x, y]) = spawn_pos {
+                vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+            }
+            vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                VISUALIZER_PICKER_WIDTH,
+                VISUALIZER_PICKER_HEIGHT,
+            )));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+
+        if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            should_close = true;
+        }
+
+        let time_s = vp_ctx.input(|i| i.time);
+        let target_spectrum = if is_live_audio {
+            live_fft.clone()
+        } else {
+            SpectrumFrame::demo_preview(time_s)
+        };
+        let target_vu = (target_spectrum.bass * 0.55
+            + target_spectrum.mid * 0.35
+            + target_spectrum.treble * 0.15)
+            .clamp(0.06, 1.0);
+        preview_anim.step(&target_spectrum, target_vu, true, preview_dt);
+        let preview_vu = (preview_anim.bass * 0.55
+            + preview_anim.mid * 0.35
+            + preview_anim.treble * 0.15)
+            .clamp(0.06, 1.0);
+
+        let (canvas_bg, outer_border, card_bg, card_border, title_col, sub_col) = match theme {
+            ThemeMode::Dark => (
+                Color32::from_rgb(13, 15, 20),
+                Color32::from_rgb(46, 52, 68),
+                Color32::from_rgb(20, 23, 31),
+                Color32::from_rgb(38, 43, 56),
+                Color32::from_rgb(241, 245, 249),
+                Color32::from_rgb(142, 152, 172),
+            ),
+            ThemeMode::Light => (
+                Color32::from_rgb(244, 246, 250),
+                Color32::from_rgb(206, 212, 226),
+                Color32::from_rgb(255, 255, 255),
+                Color32::from_rgb(218, 222, 234),
+                Color32::from_rgb(15, 23, 42),
+                Color32::from_rgb(100, 112, 132),
+            ),
+        };
+
+        let outer_frame = egui::Frame::none()
+            .fill(canvas_bg)
+            .stroke(Stroke::new(1.0, outer_border))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(14.0, 12.0));
+
+        egui::CentralPanel::default()
+            .frame(outer_frame)
+            .show(vp_ctx, |ui| {
+                // ── Draggable Header Bar ──────────────────────────────────────────
+                let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 28.0),
+                    Sense::click_and_drag(),
+                );
+                if hdr_resp.drag_started_by(egui::PointerButton::Primary) {
+                    vp_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                ui.painter().text(
+                    Pos2::new(hdr_rect.left() + 2.0, hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Visualizer Studio",
+                    FontId::new(14.0, FontFamily::Proportional),
+                    title_col,
+                );
+
+                // Live Audio / Demo Loop status pill
+                let (pill_text, pill_col) = if is_live_audio {
+                    ("● LIVE AUDIO", Color32::from_rgb(34, 197, 94))
+                } else {
+                    ("● LIVE PREVIEW", Color32::from_rgb(56, 189, 248))
+                };
+                let pill_font = FontId::new(9.5, FontFamily::Proportional);
+                let pill_galley = ui
+                    .painter()
+                    .layout_no_wrap(pill_text.to_string(), pill_font.clone(), pill_col);
+                let pill_w = pill_galley.size().x + 12.0;
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(hdr_rect.right() - 28.0 - pill_w, hdr_rect.center().y - 9.0),
+                    Vec2::new(pill_w, 18.0),
+                );
+                ui.painter().rect_filled(
+                    pill_rect,
+                    Rounding::same(9.0),
+                    Color32::from_rgba_unmultiplied(pill_col.r(), pill_col.g(), pill_col.b(), 24),
+                );
+                ui.painter().rect_stroke(
+                    pill_rect,
+                    Rounding::same(9.0),
+                    Stroke::new(
+                        0.8,
+                        Color32::from_rgba_unmultiplied(
+                            pill_col.r(),
+                            pill_col.g(),
+                            pill_col.b(),
+                            110,
+                        ),
+                    ),
+                );
+                ui.painter().text(
+                    pill_rect.center(),
+                    Align2::CENTER_CENTER,
+                    pill_text,
+                    pill_font,
+                    pill_col,
+                );
+
+                // Close `×` button
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(hdr_rect.right() - 10.0, hdr_rect.center().y),
+                    Vec2::splat(20.0),
+                );
+                let close_resp = ui.interact(
+                    close_rect,
+                    ui.id().with("viz_picker_close"),
+                    Sense::click(),
+                );
+                if close_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        close_rect,
+                        Rounding::same(5.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                    );
+                }
+                ui.painter().text(
+                    close_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::new(15.0, FontFamily::Proportional),
+                    if close_resp.hovered() {
+                        title_col
+                    } else {
+                        sub_col
+                    },
+                );
+                if close_resp.clicked() {
+                    should_close = true;
+                }
+
+                ui.add_space(6.0);
+
+                // ── Master Enable Toggle Strip ────────────────────────────────────
+                let toggle_frame = egui::Frame::none()
+                    .fill(card_bg)
+                    .stroke(Stroke::new(1.0, card_border))
+                    .rounding(Rounding::same(9.0))
+                    .inner_margin(Margin::symmetric(10.0, 5.0));
+                toggle_frame.show(ui, |ui| {
+                    if draw_context_toggle_row(
+                        ui,
+                        "Enable Background Visualizer",
+                        config.window.show_vu_meter,
+                        Color32::from_rgb(34, 197, 94),
+                        None,
+                        theme,
+                    )
+                    .clicked()
+                    {
+                        config.window.show_vu_meter = !config.window.show_vu_meter;
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // ── Live 60 FPS Animated 5-Card Gallery ───────────────────────────
+                let styles = VisualizerStyle::ALL;
+                let gap = 9.0;
+                let avail_w = ui.available_width();
+                let half_w = (avail_w - gap) * 0.5;
+                let card_h = 128.0;
+
+                // Row 1: Studio VU & FFT Spectrum
+                // Row 2: Orbital Halo & Liquid Aurora
+                for row in 0..2 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for col in 0..2 {
+                            let style = styles[row * 2 + col];
+                            if draw_visualizer_preview_card(
+                                ui,
+                                Vec2::new(half_w, card_h),
+                                style,
+                                config.window.visualizer_style == style,
+                                preview_vu,
+                                &preview_anim,
+                                preview_accent_rgb,
+                                preview_accent,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                config.window.visualizer_style = style;
+                                config.window.show_vu_meter = true;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+
+                // Row 3: Full-width Showcase Card for Pulse & Scope (AcousticRipples)
+                let fifth = styles[4];
+                if draw_visualizer_preview_card(
+                    ui,
+                    Vec2::new(avail_w, 120.0),
+                    fifth,
+                    config.window.visualizer_style == fifth,
+                    preview_vu,
+                    &preview_anim,
+                    preview_accent_rgb,
+                    preview_accent,
+                    theme,
+                )
+                .clicked()
+                {
+                    config.window.visualizer_style = fifth;
+                    config.window.show_vu_meter = true;
+                    changed = true;
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Click any live card to switch immediately · Esc to close")
+                        .size(10.5)
+                        .color(sub_col),
+                );
+            });
+
+        // Lock cleanly to native monitor VSync (60/120/144 Hz) with zero sleep-timer jitter
+        vp_ctx.request_repaint();
+
+        if should_close {
+            vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    });
+
+    editor.visualizer_preview_anim = preview_anim;
+
+    if should_close {
+        editor.visualizer_picker_open = false;
+        editor.visualizer_picker_was_open = false;
+        editor.visualizer_preview_last_tick = None;
+    } else {
+        editor.visualizer_picker_was_open = true;
+    }
+
+    changed
+}
+
+/// Renders one interactive live-animated preview card inside the **Visualizer Studio** gallery.
+#[allow(clippy::too_many_arguments)]
+fn draw_visualizer_preview_card(
+    ui: &mut Ui,
+    size: Vec2,
+    style: VisualizerStyle,
+    is_selected: bool,
+    preview_vu: f32,
+    preview_anim: &VisualizerAnimState,
+    accent_rgb: [u8; 3],
+    accent_col: Color32,
+    theme: ThemeMode,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let (card_bg, border_col, title_col, sub_col, stage_bg) = match theme {
+        ThemeMode::Dark => (
+            if is_selected {
+                Color32::from_rgb(24, 28, 38)
+            } else if resp.hovered() {
+                Color32::from_rgb(22, 25, 34)
+            } else {
+                Color32::from_rgb(18, 21, 28)
+            },
+            if is_selected {
+                accent_col
+            } else if resp.hovered() {
+                Color32::from_rgb(68, 76, 98)
+            } else {
+                Color32::from_rgb(38, 43, 56)
+            },
+            Color32::from_rgb(241, 245, 249),
+            Color32::from_rgb(138, 148, 168),
+            Color32::from_rgb(13, 15, 21),
+        ),
+        ThemeMode::Light => (
+            if is_selected {
+                Color32::from_rgb(240, 245, 255)
+            } else if resp.hovered() {
+                Color32::from_rgb(248, 250, 254)
+            } else {
+                Color32::from_rgb(255, 255, 255)
+            },
+            if is_selected {
+                accent_col
+            } else if resp.hovered() {
+                Color32::from_rgb(176, 184, 204)
+            } else {
+                Color32::from_rgb(214, 218, 230)
+            },
+            Color32::from_rgb(15, 23, 42),
+            Color32::from_rgb(100, 112, 132),
+            Color32::from_rgb(236, 240, 248),
+        ),
+    };
+
+    let rounding = Rounding::same(10.0);
+    let painter = ui.painter();
+    painter.rect_filled(rect, rounding, card_bg);
+    painter.rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(if is_selected { 1.6 } else { 1.0 }, border_col),
+    );
+
+    // Live visualizer stage inside the upper portion of the preview card
+    let stage_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 7.0, rect.top() + 7.0),
+        Pos2::new(rect.right() - 7.0, rect.bottom() - 40.0),
+    );
+    let stage_round = Rounding::same(7.0);
+    painter.rect_filled(stage_rect, stage_round, stage_bg);
+
+    // Run the EXACT GPU Mesh visualizer renderer live at native VSync!
+    draw_visualizer_background(
+        painter,
+        stage_rect,
+        7.0,
+        style,
+        preview_vu,
+        preview_anim,
+        accent_rgb,
+        true,
+        theme,
+        false,
+    );
+
+    // Mini Studio LED at top-center of preview stage
+    let led_rect = Rect::from_center_size(
+        Pos2::new(stage_rect.center().x, stage_rect.top() + 6.5),
+        Vec2::new(16.0, 3.2),
+    );
+    painter.rect_filled(led_rect, Rounding::same(1.5), Color32::from_rgb(34, 197, 94));
+
+    // Subtle mini speaker/headphone node dot in center of stage so you see icon framing
+    let icon_c = Pos2::new(stage_rect.center().x, stage_rect.center().y - 1.0);
+    let icon_col = match theme {
+        ThemeMode::Dark => Color32::from_rgba_unmultiplied(226, 232, 240, 185),
+        ThemeMode::Light => Color32::from_rgba_unmultiplied(30, 41, 59, 175),
+    };
+    // Crisp minimalist headphone arc silhouette
+    let r = 8.5f32;
+    let arc_pts: Vec<Pos2> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let ang = std::f32::consts::PI + t * std::f32::consts::PI;
+            Pos2::new(icon_c.x + r * ang.cos(), icon_c.y + 1.5 + r * ang.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(arc_pts, Stroke::new(1.7, icon_col)));
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(icon_c.x - r, icon_c.y + 4.5), Vec2::new(3.6, 6.8)),
+        Rounding::same(1.6),
+        icon_col,
+    );
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(icon_c.x + r, icon_c.y + 4.5), Vec2::new(3.6, 6.8)),
+        Rounding::same(1.6),
+        icon_col,
+    );
+
+    // Subtle stage border
+    painter.rect_stroke(
+        stage_rect,
+        stage_round,
+        Stroke::new(
+            0.8,
+            if is_selected {
+                Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), 120)
+            } else {
+                Color32::from_rgba_unmultiplied(120, 130, 155, 45)
+            },
+        ),
+    );
+
+    // Title + Tech Badge + Subtitle
+    let text_x = rect.left() + 9.0;
+    let title_y = stage_rect.bottom() + 12.0;
+    painter.text(
+        Pos2::new(text_x, title_y),
+        Align2::LEFT_CENTER,
+        style.display_name(),
+        FontId::new(11.8, FontFamily::Proportional),
+        title_col,
+    );
+
+    // Crisp right-aligned tech badge (`20-BAND FFT`, `RADIAL FFT`, etc.)
+    let badge_font = FontId::new(8.2, FontFamily::Proportional);
+    let badge_col = if is_selected { accent_col } else { sub_col };
+    let badge_galley =
+        painter.layout_no_wrap(style.badge_tag().to_string(), badge_font.clone(), badge_col);
+    let bw = badge_galley.size().x + 8.0;
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 8.0 - bw, title_y - 6.5),
+        Vec2::new(bw, 13.0),
+    );
+    painter.rect_filled(
+        badge_rect,
+        Rounding::same(3.5),
+        Color32::from_rgba_unmultiplied(badge_col.r(), badge_col.g(), badge_col.b(), if is_selected { 28 } else { 18 }),
+    );
+    painter.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        style.badge_tag(),
+        badge_font,
+        badge_col,
+    );
+
+    painter.text(
+        Pos2::new(text_x, stage_rect.bottom() + 27.0),
+        Align2::LEFT_CENTER,
+        style.subtitle(),
+        FontId::new(9.5, FontFamily::Proportional),
+        sub_col,
     );
 
     resp

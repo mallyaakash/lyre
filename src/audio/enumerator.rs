@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use windows::core::PWSTR;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    DEVICE_STATE_ACTIVE,
+    eCapture, eCommunications, eConsole, eRender, EDataFlow, ERole, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
@@ -29,7 +29,9 @@ pub struct AudioSnapshot {
     pub outputs: Vec<AudioEndpoint>,
     pub inputs: Vec<AudioEndpoint>,
     pub default_output_id: Option<String>,
+    pub default_output_comm_id: Option<String>,
     pub default_input_id: Option<String>,
+    pub default_input_comm_id: Option<String>,
 }
 
 /// Creates a fresh `IMMDeviceEnumerator` instance on the current COM-initialized thread.
@@ -41,12 +43,16 @@ pub fn create_device_enumerator() -> Result<IMMDeviceEnumerator, String> {
 }
 
 /// Queries a full snapshot of all active Output (`eRender`) and Input (`eCapture`) devices
-/// along with the current default endpoint IDs.
+/// along with the current default endpoint IDs (`eConsole` and `eCommunications`).
 pub fn enumerate_audio_snapshot(
     enumerator: &IMMDeviceEnumerator,
 ) -> Result<AudioSnapshot, String> {
-    let default_output_id = get_default_endpoint_id(enumerator, eRender);
-    let default_input_id = get_default_endpoint_id(enumerator, eCapture);
+    let default_output_id = get_default_endpoint_id_for_role(enumerator, eRender, eConsole);
+    let default_output_comm_id =
+        get_default_endpoint_id_for_role(enumerator, eRender, eCommunications);
+    let default_input_id = get_default_endpoint_id_for_role(enumerator, eCapture, eConsole);
+    let default_input_comm_id =
+        get_default_endpoint_id_for_role(enumerator, eCapture, eCommunications);
 
     let outputs = enumerate_direction(
         enumerator,
@@ -65,7 +71,9 @@ pub fn enumerate_audio_snapshot(
         outputs,
         inputs,
         default_output_id,
+        default_output_comm_id,
         default_input_id,
+        default_input_comm_id,
     })
 }
 
@@ -73,9 +81,17 @@ pub fn get_default_endpoint_id(
     enumerator: &IMMDeviceEnumerator,
     data_flow: EDataFlow,
 ) -> Option<String> {
+    get_default_endpoint_id_for_role(enumerator, data_flow, eConsole)
+}
+
+pub fn get_default_endpoint_id_for_role(
+    enumerator: &IMMDeviceEnumerator,
+    data_flow: EDataFlow,
+    role: ERole,
+) -> Option<String> {
     unsafe {
         let device = enumerator
-            .GetDefaultAudioEndpoint(data_flow, eConsole)
+            .GetDefaultAudioEndpoint(data_flow, role)
             .ok()?;
         get_device_id(&device).ok()
     }
