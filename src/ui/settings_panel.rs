@@ -16,7 +16,8 @@ use crate::config::{
     ThemeMode, VisualizerStyle, DEFAULT_COLOR_PALETTE,
 };
 use crate::tray::win32_window::{
-    compute_same_monitor_cursor_menu_pos, compute_same_monitor_dialog_pos,
+    compute_same_monitor_cursor_menu_physical_pos, compute_same_monitor_dialog_pos,
+    position_window_by_title_win32,
 };
 use crate::ui::grid::create_new_button_from_audio;
 use crate::ui::icons::IconCache;
@@ -39,8 +40,10 @@ pub struct ContextMenuState {
     pub target_button_idx: Option<usize>,
     /// Active tab inside the compact tabbed context menu (`Quick` | `Look` | `Window`).
     pub active_tab: ContextMenuTab,
-    /// Logical screen coordinates `[x, y]` where the context window spawns.
+    /// Logical screen coordinates `[x, y]` hint where the context window spawns.
     pub spawn_pos: [f32; 2],
+    /// Exact Win32 virtual-desktop physical pixel coordinates `[px_x, px_y]` (immune to mixed-DPI drift).
+    pub spawn_physical_pos: Option<[i32; 2]>,
     /// Timestamp when the context window was opened (used for focus-loss dismissal).
     pub opened_at: Instant,
     /// Whether the context window has observed OS focus yet.
@@ -156,18 +159,21 @@ impl EditorState {
         } else {
             CONTEXT_MENU_HEIGHT_NO_BTN
         };
-        let spawn_pos = compute_same_monitor_cursor_menu_pos(
+        let (spawn_pos, spawn_physical_pos) = match compute_same_monitor_cursor_menu_physical_pos(
             main_hwnd.unwrap_or(0),
             menu_w,
             menu_h,
             pixels_per_point,
-        )
-        .unwrap_or([240.0, 240.0]);
+        ) {
+            Some((logical, phys)) => (logical, Some(phys)),
+            None => ([240.0, 240.0], None),
+        };
 
         self.context_menu = Some(ContextMenuState {
             target_button_idx,
             active_tab: ContextMenuTab::Quick,
             spawn_pos,
+            spawn_physical_pos,
             opened_at: Instant::now(),
             had_focus: false,
             just_opened: true,
@@ -2084,6 +2090,7 @@ pub fn render_context_menu_viewport(
     let mut tab_next = menu_state.active_tab;
     let just_opened = menu_state.just_opened;
     let spawn_pos = menu_state.spawn_pos;
+    let spawn_physical_pos = menu_state.spawn_physical_pos;
 
     let outputs_muted = audio.are_outputs_muted();
     let inputs_muted = audio.are_inputs_muted();
@@ -2121,10 +2128,20 @@ pub fn render_context_menu_viewport(
         });
 
         if just_opened {
-            vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
-                spawn_pos[0],
-                spawn_pos[1],
-            )));
+            if let Some([px_x, px_y]) = spawn_physical_pos {
+                // Exact Win32 SetWindowPos avoids winit's mixed-DPI negative-coordinate shift on multi-monitor setups
+                if !position_window_by_title_win32("Lyre — Quick Context Menu", px_x, px_y) {
+                    vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                        spawn_pos[0],
+                        spawn_pos[1],
+                    )));
+                }
+            } else {
+                vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                    spawn_pos[0],
+                    spawn_pos[1],
+                )));
+            }
             vp_ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 

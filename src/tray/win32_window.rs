@@ -10,10 +10,11 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNA, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    FindWindowW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, WM_CLOSE, WM_NULL, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 #[link(name = "kernel32")]
@@ -816,15 +817,39 @@ pub fn compute_same_monitor_dialog_pos(
     }
 }
 
-/// Computes the ideal logical screen coordinates `[x, y]` for opening the custom
-/// **Linear / Raycast Matte Obsidian** right-click context window right at the cursor,
-/// clamped within the current monitor's work area (`rcWork`).
-pub fn compute_same_monitor_cursor_menu_pos(
+/// Moves a child viewport window identified by its exact Win32 window title to exact virtual-desktop
+/// physical coordinates `(physical_x, physical_y)`, completely immune to `winit` mixed-DPI scaling drift
+/// on multi-monitor setups (especially secondary monitors with negative X coordinates).
+pub fn position_window_by_title_win32(title: &str, physical_x: i32, physical_y: i32) -> bool {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, windows::core::PCWSTR::from_raw(wide.as_ptr())) {
+            if !hwnd.0.is_null() {
+                return SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    physical_x,
+                    physical_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+                .is_ok();
+            }
+        }
+    }
+    false
+}
+
+/// Computes both the logical `[x, y]` hint and the exact physical pixel `[px_x, px_y]` spawn position
+/// for Lyre's right-click context window near the cursor, kept within Lyre's horizontal bounds and
+/// strictly clamped inside the current monitor's work area (`rcWork`).
+pub fn compute_same_monitor_cursor_menu_physical_pos(
     hwnd_val: isize,
     menu_w: f32,
     menu_h: f32,
     pixels_per_point: f32,
-) -> Option<[f32; 2]> {
+) -> Option<([f32; 2], [i32; 2])> {
     let ppp = pixels_per_point.max(1.0);
     unsafe {
         let mut pt = POINT::default();
@@ -858,25 +883,36 @@ pub fn compute_same_monitor_cursor_menu_pos(
                             let win_max_x = (win.right - px_w).min(max_x).max(win_min_x);
                             pt.x.clamp(win_min_x, win_max_x)
                         } else {
-                            // Window is narrower than the menu -> anchor flush with Lyre's left edge
                             win.left.clamp(min_x, max_x)
                         }
                     } else {
                         pt.x.clamp(min_x, max_x)
                     }
                 };
-                // Open downward from cursor when there is room, otherwise flip cleanly upward
                 let target_y = if pt.y + px_h <= work.bottom - margin {
                     pt.y.clamp(min_y, max_y)
                 } else {
                     (pt.y - px_h).clamp(min_y, max_y)
                 };
-                return Some([target_x as f32 / ppp, target_y as f32 / ppp]);
+                return Some((
+                    [target_x as f32 / ppp, target_y as f32 / ppp],
+                    [target_x, target_y],
+                ));
             }
         }
 
-        Some([pt.x as f32 / ppp, pt.y as f32 / ppp])
+        Some(([pt.x as f32 / ppp, pt.y as f32 / ppp], [pt.x, pt.y]))
     }
+}
+
+pub fn compute_same_monitor_cursor_menu_pos(
+    hwnd_val: isize,
+    menu_w: f32,
+    menu_h: f32,
+    pixels_per_point: f32,
+) -> Option<[f32; 2]> {
+    compute_same_monitor_cursor_menu_physical_pos(hwnd_val, menu_w, menu_h, pixels_per_point)
+        .map(|(logical, _)| logical)
 }
 
 #[cfg(test)]
