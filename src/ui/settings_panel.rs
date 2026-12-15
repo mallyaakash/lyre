@@ -2114,6 +2114,9 @@ pub fn render_context_menu_viewport(
         if just_opened || vp_ctx.style().visuals.dark_mode != (theme == ThemeMode::Dark) {
             apply_theme(vp_ctx, theme);
         }
+        vp_ctx.style_mut(|s| {
+            s.interaction.tooltip_delay = 0.85;
+        });
 
         if just_opened {
             vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
@@ -2387,6 +2390,7 @@ pub fn render_context_menu_viewport(
                                     false,
                                     theme,
                                 )
+                                .on_hover_text("Make this audio device the active Windows & Sonar default.")
                                 .clicked()
                                 {
                                     chosen_action = ContextMenuAction::SwitchButton(idx);
@@ -2402,6 +2406,7 @@ pub fn render_context_menu_viewport(
                                     Some("Mid-Click"),
                                     theme,
                                 )
+                                .on_hover_text("Mute or unmute just this device (shortcut: middle-click the card).")
                                 .clicked()
                                 {
                                     chosen_action = ContextMenuAction::ToggleMuteButton(idx);
@@ -2417,6 +2422,7 @@ pub fn render_context_menu_viewport(
                                     false,
                                     theme,
                                 )
+                                .on_hover_text("Edit this button's device, icon, accent color, badge, and auto-switch rule.")
                                 .clicked()
                                 {
                                     chosen_action = ContextMenuAction::EditButton(idx);
@@ -2433,6 +2439,7 @@ pub fn render_context_menu_viewport(
                                     false,
                                     theme,
                                 )
+                                .on_hover_text("Create a copy of this button card in your grid.")
                                 .clicked()
                                 {
                                     chosen_action = ContextMenuAction::DuplicateButton(idx);
@@ -2449,6 +2456,7 @@ pub fn render_context_menu_viewport(
                                     true,
                                     theme,
                                 )
+                                .on_hover_text("Remove this button card from Lyre.")
                                 .clicked()
                                 {
                                     chosen_action = ContextMenuAction::DeleteButton(idx);
@@ -2472,6 +2480,7 @@ pub fn render_context_menu_viewport(
                                 false,
                                 theme,
                             )
+                            .on_hover_text("Add a new output or microphone button card to your grid.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::AddButton;
@@ -2488,6 +2497,7 @@ pub fn render_context_menu_viewport(
                                 false,
                                 theme,
                             )
+                            .on_hover_text("Open floating volume mixer for individual Windows apps and Sonar channels.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::OpenMiniMixer;
@@ -2504,6 +2514,7 @@ pub fn render_context_menu_viewport(
                                 false,
                                 theme,
                             )
+                            .on_hover_text("Preview and switch between 5 real-time GPU audio visualizers.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::OpenVisualizerPicker;
@@ -2531,6 +2542,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Mute or unmute all configured playback/output devices at once.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleMuteOutputs;
@@ -2545,6 +2557,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Mute or unmute all configured microphones at once.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleMuteInputs;
@@ -2564,6 +2577,7 @@ pub fn render_context_menu_viewport(
                                 Some("F2"),
                                 theme,
                             )
+                            .on_hover_text("Hide the title bar and toolbar for a clean buttons-only floating deck.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleMinimalist;
@@ -2578,6 +2592,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Switch between Matte Obsidian dark theme and crisp Light theme.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleTheme;
@@ -2592,6 +2607,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Show or hide device names beneath icons across all cards.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleLabels;
@@ -2606,6 +2622,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Switch from the square button grid to a slim horizontal pill bar.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleCompactStrip;
@@ -2632,6 +2649,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Toggle live real-time audio visualizations on the background of active cards.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleVuMeter;
@@ -2647,6 +2665,7 @@ pub fn render_context_menu_viewport(
                                 false,
                                 theme,
                             )
+                            .on_hover_text("Open Visualizer Studio to preview and choose your favorite visualizer.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::OpenVisualizerPicker;
@@ -2667,6 +2686,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Keep Lyre pinned above other desktop windows.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleAlwaysOnTop;
@@ -2681,6 +2701,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Lock window position, size, and button order to prevent accidental drags.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleLayoutLock;
@@ -2695,6 +2716,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Magnetically snap Lyre to monitor edges and corners when dragged nearby.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleMagneticSnap;
@@ -2709,6 +2731,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("When snapped to a screen edge, tuck into a slim peek strip and slide out on hover.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleDockAutoHide;
@@ -2723,6 +2746,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Automatically switch to devices marked 'Auto-Switch on Connect' when powered on or plugged in.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleWatchdog;
@@ -2737,6 +2761,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Hide Lyre's Windows Taskbar icon while keeping the widget open on your desktop.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleHideFromTaskbar;
@@ -2751,6 +2776,7 @@ pub fn render_context_menu_viewport(
                                 None,
                                 theme,
                             )
+                            .on_hover_text("Automatically launch Lyre when you sign in to Windows.")
                             .clicked()
                             {
                                 chosen_action = ContextMenuAction::ToggleLaunchAtStartup;
@@ -2764,12 +2790,14 @@ pub fn render_context_menu_viewport(
                 ui.add_space(remaining);
                 ui.columns(2, |cols| {
                     if draw_context_footer_button(&mut cols[0], "Hide to Tray", false, theme)
+                        .on_hover_text("Hide the desktop window into the Windows System Tray.")
                         .clicked()
                     {
                         chosen_action = ContextMenuAction::HideToTray;
                         should_close = true;
                     }
                     if draw_context_footer_button(&mut cols[1], "Quit Lyre", true, theme)
+                        .on_hover_text("Save settings and exit Lyre completely.")
                         .clicked()
                     {
                         chosen_action = ContextMenuAction::QuitApp;
