@@ -2116,6 +2116,8 @@ pub fn render_context_menu_viewport(
         }
         vp_ctx.style_mut(|s| {
             s.interaction.tooltip_delay = 0.85;
+            // Keep wrapped tooltips comfortably narrower than the 304px context menu viewport
+            s.spacing.tooltip_width = 244.0;
         });
 
         if just_opened {
@@ -3506,8 +3508,8 @@ pub fn render_visualizer_picker_viewport(
                 );
             });
 
-        // Lock cleanly to native monitor VSync (60/120/144 Hz) with zero sleep-timer jitter
-        vp_ctx.request_repaint();
+        // Paced ~60 FPS repaint keeps live previews silky without starving DWM/OpenGL SwapBuffers
+        vp_ctx.request_repaint_after(Duration::from_millis(14));
 
         if should_close {
             vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));

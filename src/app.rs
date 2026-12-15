@@ -275,8 +275,10 @@ impl LyreApp {
         }
 
         // Keep window expanded while user is interacting with popups, dialogs, or dragging
-        let modal_open =
-            self.editor.context_menu.is_some() || self.editor.selected_button_idx.is_some();
+        let modal_open = self.editor.context_menu.is_some()
+            || self.editor.selected_button_idx.is_some()
+            || self.editor.visualizer_picker_open
+            || self.editor.mini_mixer_open;
         if pointer_down || modal_open {
             self.dock_last_hover = Instant::now();
             self.restore_dock_expanded_if_hidden();

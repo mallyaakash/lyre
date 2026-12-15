@@ -720,9 +720,12 @@ pub fn render_button_grid(
     ui.ctx()
         .data_mut(|d| d.insert_temp(anim_id, anim_state));
 
-    if needs_immediate_repaint || needs_fast_repaint {
-        // Lock cleanly to native monitor VSync (60/120/144 Hz) with zero Windows timer jitter
+    if needs_immediate_repaint {
         ui.ctx().request_repaint();
+    } else if needs_fast_repaint {
+        // Paced ~60-72 FPS cadence prevents uncapped WGL/OpenGL DWM buffer flicker on borderless tool windows
+        // while VisualizerAnimState's per-frame dt interpolation keeps motion silky smooth.
+        ui.ctx().request_repaint_after(Duration::from_millis(14));
     } else if needs_standby_repaint && config.window.visible {
         // Gentle low-CPU ambient drift (~22 FPS) while settled in calm standby
         ui.ctx().request_repaint_after(Duration::from_millis(45));

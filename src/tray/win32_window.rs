@@ -260,7 +260,7 @@ pub fn set_window_visible_win32(hwnd_val: isize, visible: bool) {
             }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-            let _ = InvalidateRect(hwnd, None, BOOL::from(true));
+            let _ = InvalidateRect(hwnd, None, BOOL::from(false));
             let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         } else {
             let _ = ShowWindow(hwnd, SW_HIDE);

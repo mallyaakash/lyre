@@ -549,7 +549,9 @@ fn draw_fft_spectrum_mesh(
         }
     }
 
-    clipped.add(Shape::mesh(mesh));
+    if !mesh.indices.is_empty() {
+        clipped.add(Shape::mesh(mesh));
+    }
 
     // Delicate luminous baseline hairline (always smooth, scaled by presence)
     if reflect_h > 2.0 {
@@ -631,7 +633,9 @@ fn draw_orbital_halo_mesh(
             aura_mesh.indices.push(center_v + i as u32 + 1);
         }
     }
-    clipped.add(Shape::mesh(aura_mesh));
+    if !aura_mesh.indices.is_empty() {
+        clipped.add(Shape::mesh(aura_mesh));
+    }
 
     // B. 48-point symmetrical radial FFT spectrum with GPU ribbon ring + crisp rays + sparks
     let ray_count = 48usize;
@@ -688,7 +692,9 @@ fn draw_orbital_halo_mesh(
             ]);
         }
     }
-    clipped.add(Shape::mesh(ribbon_mesh));
+    if !ribbon_mesh.indices.is_empty() {
+        clipped.add(Shape::mesh(ribbon_mesh));
+    }
 
     // Luminous continuous outer halo contour (smoothly scales down into standby ring)
     clipped.add(Shape::line(
@@ -870,7 +876,9 @@ fn draw_liquid_aurora_mesh(
             }
         }
 
-        clipped.add(Shape::mesh(mesh));
+        if !mesh.indices.is_empty() {
+            clipped.add(Shape::mesh(mesh));
+        }
 
         let mid_r = lerp_u8(c_left[0], c_right[0], 0.5);
         let mid_g = lerp_u8(c_left[1], c_right[1], 0.5);
@@ -1050,7 +1058,7 @@ fn draw_acoustic_ripples_and_scope_mesh(
         ),
     );
 
-    if max_abs > 0.004 {
+    if max_abs > 0.004 && !fill_mesh.indices.is_empty() {
         clipped.add(Shape::mesh(fill_mesh));
     }
 
