@@ -1563,7 +1563,7 @@ impl eframe::App for LyreApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.sync_placement_from_win32(1.0);
         let _ = config::save_config(&self.config);
     }
