@@ -65,6 +65,10 @@ fn main() {
             if write_multi_res_ico(&img, &ico_path).is_ok() {
                 let mut res = winresource::WindowsResource::new();
                 res.set_icon(ico_path.to_str().unwrap());
+                res.set("ProductName", "Lyre");
+                res.set("FileDescription", "Lyre");
+                res.set("OriginalFilename", "Lyre.exe");
+                res.set("InternalName", "Lyre");
                 let _ = res.compile();
             }
         }
