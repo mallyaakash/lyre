@@ -16,9 +16,10 @@ use crate::tray::{TrayCommand, TrayManager};
 use crate::ui::grid::{render_button_grid, trigger_button_volume_popup, GridEvent};
 use crate::ui::icons::IconCache;
 use crate::ui::settings_panel::{
-    button_editor_viewport_id, context_menu_viewport_id, render_button_editor_modal,
-    render_context_menu_viewport, render_top_config_bar, render_visualizer_picker_viewport,
-    visualizer_picker_viewport_id, ContextMenuAction, EditorState,
+    button_editor_viewport_id, context_menu_viewport_id, mini_mixer_viewport_id,
+    render_button_editor_modal, render_context_menu_viewport, render_mini_mixer_viewport,
+    render_top_config_bar, render_visualizer_picker_viewport, visualizer_picker_viewport_id,
+    ContextMenuAction, EditorState,
 };
 use crate::ui::theme::apply_theme;
 
@@ -531,6 +532,12 @@ impl LyreApp {
         let viz_vp = visualizer_picker_viewport_id();
         ctx.send_viewport_cmd_to(viz_vp, ViewportCommand::Visible(false));
         ctx.send_viewport_cmd_to(viz_vp, ViewportCommand::Close);
+        self.editor.mini_mixer_open = false;
+        self.editor.mini_mixer_was_open = false;
+        self.editor.mini_mixer_pos = None;
+        let mix_vp = mini_mixer_viewport_id();
+        ctx.send_viewport_cmd_to(mix_vp, ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd_to(mix_vp, ViewportCommand::Close);
     }
 
     fn set_visibility(&mut self, ctx: &Context, visible: bool) {
@@ -893,7 +900,7 @@ impl LyreApp {
 
     /// Detects 8-way edge/corner resize interactions when operating in Minimalist Frameless Mode.
     fn handle_frameless_edge_resize(&self, ctx: &Context, _viewport_rect: Rect) -> bool {
-        if !self.config.window.minimalist_mode {
+        if !self.config.window.minimalist_mode || self.config.window.layout_locked {
             return false;
         }
 
@@ -1287,12 +1294,14 @@ impl eframe::App for LyreApp {
                             );
                         }
                         GridEvent::StartWindowDrag => {
-                            self.editor.context_menu = None;
-                            if let Some(hwnd) = self.hwnd {
-                                win32_window::start_window_drag_win32(hwnd);
+                            if !self.config.window.layout_locked {
+                                self.editor.context_menu = None;
+                                if let Some(hwnd) = self.hwnd {
+                                    win32_window::start_window_drag_win32(hwnd);
+                                }
+                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                                ctx.request_repaint_after(Duration::from_millis(250));
                             }
-                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                            ctx.request_repaint_after(Duration::from_millis(250));
                         }
                         GridEvent::AddFirstButton => {
                             self.editor.context_menu = None;
@@ -1398,6 +1407,10 @@ impl eframe::App for LyreApp {
                 self.editor
                     .open_visualizer_picker(self.hwnd, ctx.pixels_per_point());
             }
+            ContextMenuAction::OpenMiniMixer => {
+                self.editor
+                    .open_mini_mixer(self.hwnd, ctx.pixels_per_point());
+            }
             ContextMenuAction::ToggleAlwaysOnTop => {
                 self.config.window.always_on_top = !self.config.window.always_on_top;
                 self.sync_window_mode(ctx);
@@ -1453,6 +1466,18 @@ impl eframe::App for LyreApp {
                 });
                 self.mark_config_dirty();
             }
+            ContextMenuAction::ToggleLayoutLock => {
+                self.config.window.layout_locked = !self.config.window.layout_locked;
+                ctx.send_viewport_cmd(ViewportCommand::Resizable(
+                    !self.config.window.layout_locked,
+                ));
+                self.editor.set_status_message(if self.config.window.layout_locked {
+                    "Layout & Position Locked".to_string()
+                } else {
+                    "Layout & Position Unlocked".to_string()
+                });
+                self.mark_config_dirty();
+            }
             ContextMenuAction::HideToTray => {
                 self.set_visibility(ctx, false);
             }
@@ -1497,6 +1522,9 @@ impl eframe::App for LyreApp {
                 ));
             }
         }
+
+        // 9b. Floating Mini Mixer popover (Apps & Sonar Channels)
+        render_mini_mixer_viewport(ctx, &self.config, &mut self.audio, &mut self.editor);
 
         // 9b. Brief auto-fading status/error toast overlay (e.g. clicking an unplugged device)
         if let Some(msg) = self.editor.status_message.clone() {

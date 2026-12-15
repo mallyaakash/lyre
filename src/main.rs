@@ -46,6 +46,7 @@ fn main() -> eframe::Result<()> {
         .with_title("Lyre — Audio Switcher")
         .with_app_id(LYRE_APP_USER_MODEL_ID)
         .with_taskbar(!app_config.window.hide_from_taskbar)
+        .with_resizable(!app_config.window.layout_locked)
         .with_decorations(!app_config.window.minimalist_mode)
         .with_inner_size([app_config.window.width, app_config.window.height])
         .with_min_inner_size([110.0, 68.0])

@@ -97,7 +97,21 @@ struct ClassicVolumeDeviceNode {
 #[derive(Deserialize, Default)]
 struct ClassicVolumeState {
     #[serde(default)]
+    volume: f32,
+    #[serde(default)]
     muted: bool,
+}
+
+/// Live volume & mute state for a SteelSeries Sonar Classic channel (`Master`, `Game`, `Media`, `Aux`, `Mic`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SonarChannelVolume {
+    /// API path role name (`"Master"`, `"game"`, `"media"`, `"aux"`, `"chatCapture"`).
+    pub role: &'static str,
+    /// Human-readable label shown in the Mini Mixer.
+    pub label: &'static str,
+    /// Normalized volume `0.0..=1.0`.
+    pub volume: f32,
+    pub muted: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -625,5 +639,61 @@ impl SonarBridge {
         self.ensure_classic_channels_unmuted();
 
         Ok(verified)
+    }
+
+    /// Queries live volume (`0.0..=1.0`) and mute state for Sonar Classic channels
+    /// (`Master`, `Game`, `Media`, `Aux`, `Mic` — intentionally omitting ChatMix since
+    /// physical headset dials handle ChatMix).
+    pub fn query_classic_channel_volumes(&mut self) -> Option<Vec<SonarChannelVolume>> {
+        let (status, body) = self.request_http("GET", "/volumeSettings/classic")?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        let settings: ClassicVolumeSettingsResponse = serde_json::from_str(&body).ok()?;
+        let mut out = Vec::with_capacity(5);
+
+        if let Some(master) = settings.masters.and_then(|m| m.classic) {
+            out.push(SonarChannelVolume {
+                role: "Master",
+                label: "Master",
+                volume: master.volume.clamp(0.0, 1.0),
+                muted: master.muted,
+            });
+        }
+        if let Some(devices) = settings.devices {
+            for (role, label) in [
+                ("game", "Game"),
+                ("media", "Media"),
+                ("aux", "Aux"),
+                ("chatCapture", "Mic"),
+            ] {
+                if let Some(state) = devices.get(role).and_then(|n| n.classic.as_ref()) {
+                    out.push(SonarChannelVolume {
+                        role,
+                        label,
+                        volume: state.volume.clamp(0.0, 1.0),
+                        muted: state.muted,
+                    });
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Sets a Sonar Classic channel's volume (`0.0..=1.0`).
+    pub fn set_classic_channel_volume(&mut self, role: &str, volume: f32) -> bool {
+        let clamped = volume.clamp(0.0, 1.0);
+        let path = format!("/volumeSettings/classic/{role}/Volume/{clamped:.3}");
+        self.request_http("PUT", &path)
+            .map(|(st, _)| (200..300).contains(&st))
+            .unwrap_or(false)
+    }
+
+    /// Sets a Sonar Classic channel's mute state.
+    pub fn set_classic_channel_mute(&mut self, role: &str, muted: bool) -> bool {
+        let path = format!("/volumeSettings/classic/{role}/Mute/{muted}");
+        self.request_http("PUT", &path)
+            .map(|(st, _)| (200..300).contains(&st))
+            .unwrap_or(false)
     }
 }

@@ -271,6 +271,9 @@ pub struct WindowState {
     /// Hide Lyre's Taskbar icon while keeping the floating widget visible on your desktop (tray/status bar only).
     #[serde(default)]
     pub hide_from_taskbar: bool,
+    /// Lock window position, size, and button layout to prevent accidental dragging or reordering.
+    #[serde(default)]
+    pub layout_locked: bool,
 }
 
 fn default_true() -> bool {
@@ -303,6 +306,7 @@ impl Default for WindowState {
             compact_strip_mode: false,
             watchdog_enabled: false,
             hide_from_taskbar: false,
+            layout_locked: false,
         }
     }
 }

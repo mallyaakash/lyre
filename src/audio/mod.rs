@@ -1,5 +1,6 @@
 pub mod enumerator;
 pub mod hid_battery;
+pub mod mixer;
 pub mod notifier;
 pub mod policy_config;
 pub mod sonar;
@@ -23,8 +24,10 @@ pub use policy_config::{
     clear_non_sonar_per_app_endpoint_overrides, clear_per_app_sonar_endpoint_overrides,
     set_default_endpoint_all_roles, set_default_endpoint_for_role,
 };
+pub use mixer::AppAudioSession;
 pub use sonar::{
-    is_sonar_virtual_name, DeviceWirelessStatus, SonarBridge, SonarRedirectionState,
+    is_sonar_virtual_name, DeviceWirelessStatus, SonarBridge, SonarChannelVolume,
+    SonarRedirectionState,
 };
 pub use spectrum::{SpectrumAnalyzer, SpectrumFrame, SPECTRUM_BANDS, WAVEFORM_SAMPLES};
 use volume::CachedEndpointHandles;
@@ -138,6 +141,39 @@ impl AudioEngine {
     /// Non-blocking snapshot of the latest real-time FFT spectrum frame.
     pub fn latest_spectrum_frame(&self) -> SpectrumFrame {
         self.spectrum.latest_frame()
+    }
+
+    /// Enumerates live per-app Windows audio sessions across all active Render endpoints.
+    pub fn list_app_audio_sessions(&self) -> Vec<AppAudioSession> {
+        ensure_com_initialized();
+        mixer::enumerate_app_audio_sessions(&self.enumerator)
+    }
+
+    /// Sets the volume (`0.0..=1.0`) for all audio sessions belonging to `pid`.
+    pub fn set_app_session_volume(&self, pid: u32, volume: f32) -> Result<(), String> {
+        ensure_com_initialized();
+        mixer::set_app_session_volume(&self.enumerator, pid, volume)
+    }
+
+    /// Sets the mute state for all audio sessions belonging to `pid`.
+    pub fn set_app_session_mute(&self, pid: u32, muted: bool) -> Result<(), String> {
+        ensure_com_initialized();
+        mixer::set_app_session_mute(&self.enumerator, pid, muted)
+    }
+
+    /// Queries SteelSeries Sonar Classic channel volumes (`Master`, `Game`, `Media`, `Aux`, `Mic`).
+    pub fn query_sonar_channel_volumes(&mut self) -> Option<Vec<SonarChannelVolume>> {
+        self.sonar.query_classic_channel_volumes()
+    }
+
+    /// Sets a SteelSeries Sonar Classic channel's volume (`0.0..=1.0`).
+    pub fn set_sonar_channel_volume(&mut self, role: &str, volume: f32) -> bool {
+        self.sonar.set_classic_channel_volume(role, volume)
+    }
+
+    /// Sets a SteelSeries Sonar Classic channel's mute state.
+    pub fn set_sonar_channel_mute(&mut self, role: &str, muted: bool) -> bool {
+        self.sonar.set_classic_channel_mute(role, muted)
     }
 
     /// Binds the `egui::Context` so external audio events immediately trigger a GUI repaint.

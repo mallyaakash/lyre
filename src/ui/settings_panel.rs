@@ -1,12 +1,16 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use egui::{
     Align2, CentralPanel, Color32, Context, CursorIcon, FontFamily, FontId, Frame as EguiFrame,
-    Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, TopBottomPanel, Ui, Vec2,
-    ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
+    Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, TextureHandle,
+    TopBottomPanel, Ui, Vec2, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
 };
 
-use crate::audio::{AudioEngine, EndpointDirection, SpectrumFrame};
+use crate::audio::mixer::extract_exe_icon_rgba;
+use crate::audio::{
+    AppAudioSession, AudioEngine, EndpointDirection, SonarChannelVolume, SpectrumFrame,
+};
 use crate::config::{
     format_hex_color, parse_hex_color, shorten_device_title, AppConfig, IconSource, PresetIcon,
     ThemeMode, VisualizerStyle, DEFAULT_COLOR_PALETTE,
@@ -16,14 +20,25 @@ use crate::tray::win32_window::{
 };
 use crate::ui::grid::create_new_button_from_audio;
 use crate::ui::icons::IconCache;
+use crate::ui::menu_icons::{draw_chevron_right, draw_menu_icon, MenuIcon};
 use crate::ui::theme::apply_theme;
 use crate::ui::visualizers::{draw_visualizer_background, VisualizerAnimState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextMenuTab {
+    #[default]
+    Quick,
+    Look,
+    Window,
+}
 
 /// Tracks the state of the custom **Linear / Raycast Matte Obsidian** right-click context window.
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
     /// If the user right-clicked on a specific button card, holds its index.
     pub target_button_idx: Option<usize>,
+    /// Active tab inside the compact tabbed context menu (`Quick` | `Look` | `Window`).
+    pub active_tab: ContextMenuTab,
     /// Logical screen coordinates `[x, y]` where the context window spawns.
     pub spawn_pos: [f32; 2],
     /// Timestamp when the context window was opened (used for focus-loss dismissal).
@@ -51,6 +66,7 @@ pub enum ContextMenuAction {
     ToggleLabels,
     ToggleVuMeter,
     OpenVisualizerPicker,
+    OpenMiniMixer,
     ToggleAlwaysOnTop,
     ToggleLaunchAtStartup,
     ToggleCompactStrip,
@@ -58,17 +74,27 @@ pub enum ContextMenuAction {
     ToggleDockAutoHide,
     ToggleWatchdog,
     ToggleHideFromTaskbar,
+    ToggleLayoutLock,
     HideToTray,
     QuitApp,
 }
 
-const CONTEXT_MENU_WIDTH: f32 = 296.0;
-const CONTEXT_MENU_HEIGHT_WITH_BTN: f32 = 740.0;
-const CONTEXT_MENU_HEIGHT_NO_BTN: f32 = 580.0;
+const CONTEXT_MENU_WIDTH: f32 = 304.0;
+const CONTEXT_MENU_HEIGHT_WITH_BTN: f32 = 478.0;
+const CONTEXT_MENU_HEIGHT_NO_BTN: f32 = 342.0;
 const VISUALIZER_PICKER_WIDTH: f32 = 388.0;
 const VISUALIZER_PICKER_HEIGHT: f32 = 524.0;
+const MINI_MIXER_WIDTH: f32 = 356.0;
+const MINI_MIXER_HEIGHT: f32 = 436.0;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MiniMixerTab {
+    #[default]
+    Apps,
+    Channels,
+}
+
+#[derive(Default)]
 pub struct EditorState {
     /// Index of the button currently being edited in the standalone dialog window, if any.
     pub selected_button_idx: Option<usize>,
@@ -92,6 +118,17 @@ pub struct EditorState {
     pub visualizer_preview_anim: VisualizerAnimState,
     /// Timestamp of the previous Visualizer Studio frame for exact `dt` calculation.
     pub visualizer_preview_last_tick: Option<Instant>,
+    /// Whether the floating Mini Mixer popover (`Apps` | `Channels`) is open.
+    pub mini_mixer_open: bool,
+    pub mini_mixer_was_open: bool,
+    pub mini_mixer_pos: Option<[f32; 2]>,
+    pub mini_mixer_tab: MiniMixerTab,
+    pub mini_mixer_apps: Vec<AppAudioSession>,
+    pub mini_mixer_apps_at: Option<Instant>,
+    pub mini_mixer_channels: Vec<SonarChannelVolume>,
+    pub mini_mixer_channels_at: Option<Instant>,
+    /// Cached real Windows `.exe` icons for apps shown in the Mini Mixer (`exe_path -> TextureHandle`).
+    pub app_icon_cache: HashMap<String, Option<TextureHandle>>,
 }
 
 impl EditorState {
@@ -129,6 +166,7 @@ impl EditorState {
 
         self.context_menu = Some(ContextMenuState {
             target_button_idx,
+            active_tab: ContextMenuTab::Quick,
             spawn_pos,
             opened_at: Instant::now(),
             had_focus: false,
@@ -144,6 +182,20 @@ impl EditorState {
             main_hwnd.unwrap_or(0),
             VISUALIZER_PICKER_WIDTH,
             VISUALIZER_PICKER_HEIGHT,
+            pixels_per_point,
+        );
+    }
+
+    /// Opens the floating **Mini Mixer** popover (`Apps` | `Channels`) on the same monitor as `main_hwnd`.
+    pub fn open_mini_mixer(&mut self, main_hwnd: Option<isize>, pixels_per_point: f32) {
+        self.mini_mixer_open = true;
+        self.mini_mixer_was_open = false;
+        self.mini_mixer_apps_at = None;
+        self.mini_mixer_channels_at = None;
+        self.mini_mixer_pos = compute_same_monitor_dialog_pos(
+            main_hwnd.unwrap_or(0),
+            MINI_MIXER_WIDTH,
+            MINI_MIXER_HEIGHT,
             pixels_per_point,
         );
     }
@@ -1028,6 +1080,10 @@ pub fn context_menu_viewport_id() -> ViewportId {
 
 pub fn visualizer_picker_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("lyre_visualizer_picker_viewport")
+}
+
+pub fn mini_mixer_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("lyre_mini_mixer_viewport")
 }
 
 /// Renders the per-button customization dialog inside an **independent native OS viewport**
@@ -2025,6 +2081,7 @@ pub fn render_context_menu_viewport(
 
     let mut chosen_action = ContextMenuAction::None;
     let mut should_close = false;
+    let mut tab_next = menu_state.active_tab;
     let just_opened = menu_state.just_opened;
     let spawn_pos = menu_state.spawn_pos;
 
@@ -2041,6 +2098,7 @@ pub fn render_context_menu_viewport(
     let dock_auto_hide = config.window.dock_auto_hide;
     let watchdog_enabled = config.window.watchdog_enabled;
     let hide_from_taskbar = config.window.hide_from_taskbar;
+    let layout_locked = config.window.layout_locked;
 
     let target_btn_info = menu_state.target_button_idx.and_then(|idx| {
         config.buttons.get(idx).map(|b| {
@@ -2219,321 +2277,491 @@ pub fn render_context_menu_viewport(
 
                 ui.add_space(6.0);
 
+                // ── Compact 3-Tab Segmented Bar (`Quick` | `Look` | `Window`) ────────
+                let tab_accent = target_btn_info
+                    .as_ref()
+                    .map(|(_, _, _, acc, _, _)| *acc)
+                    .unwrap_or(default_accent);
+                let (seg_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 26.0),
+                    Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(seg_rect, Rounding::same(8.0), card_bg);
+                ui.painter()
+                    .rect_stroke(seg_rect, Rounding::same(8.0), Stroke::new(1.0, card_border));
+
+                let tab_w = (seg_rect.width() - 6.0) / 3.0;
+                for (i, (tab, label)) in [
+                    (ContextMenuTab::Quick, "Quick"),
+                    (ContextMenuTab::Look, "Look"),
+                    (ContextMenuTab::Window, "Window"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let btn_rect = Rect::from_min_size(
+                        Pos2::new(
+                            seg_rect.left() + 3.0 + (i as f32) * tab_w,
+                            seg_rect.top() + 3.0,
+                        ),
+                        Vec2::new(tab_w, seg_rect.height() - 6.0),
+                    );
+                    let resp = ui.interact(btn_rect, ui.id().with(("ctx_tab", i)), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let selected = tab_next == tab;
+                    if selected {
+                        ui.painter().rect_filled(
+                            btn_rect,
+                            Rounding::same(5.5),
+                            Color32::from_rgba_unmultiplied(
+                                tab_accent.r(),
+                                tab_accent.g(),
+                                tab_accent.b(),
+                                if theme == ThemeMode::Dark { 34 } else { 26 },
+                            ),
+                        );
+                        ui.painter().rect_stroke(
+                            btn_rect,
+                            Rounding::same(5.5),
+                            Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(
+                                    tab_accent.r(),
+                                    tab_accent.g(),
+                                    tab_accent.b(),
+                                    130,
+                                ),
+                            ),
+                        );
+                    }
+                    let txt_col = if selected {
+                        if theme == ThemeMode::Dark {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(15, 23, 42)
+                        }
+                    } else {
+                        section_label_col
+                    };
+                    ui.painter().text(
+                        btn_rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::new(11.2, FontFamily::Proportional),
+                        txt_col,
+                    );
+                    if resp.clicked() {
+                        tab_next = tab;
+                    }
+                }
+
+                ui.add_space(7.0);
+
                 let group_frame = EguiFrame::none()
                     .fill(card_bg)
                     .stroke(Stroke::new(1.0, card_border))
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::symmetric(6.0, 5.0));
 
-                // ── Section 1: Target Button Actions (when right-clicking a button) ──
-                if let Some((idx, _, _, accent, is_active, is_muted)) = target_btn_info {
-                    group_frame.show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                match tab_next {
+                    ContextMenuTab::Quick => {
+                        if let Some((idx, _, _, _accent, is_active, is_muted)) = target_btn_info {
+                            group_frame.show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
 
-                        let switch_badge = if is_active { "Active" } else { "Switch" };
-                        if draw_context_action_row(
-                            ui,
-                            "Switch Active Device",
-                            Some(switch_badge),
-                            Some(if is_active {
-                                Color32::from_rgb(34, 197, 94)
-                            } else {
-                                accent
-                            }),
-                            false,
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            chosen_action = ContextMenuAction::SwitchButton(idx);
-                            should_close = true;
+                                let switch_badge = if is_active { "Active" } else { "Switch" };
+                                if draw_context_action_row(
+                                    ui,
+                                    MenuIcon::SetActive,
+                                    "Set Active",
+                                    Some(switch_badge),
+                                    if is_active {
+                                        Some(Color32::from_rgb(34, 197, 94))
+                                    } else {
+                                        None
+                                    },
+                                    false,
+                                    false,
+                                    theme,
+                                )
+                                .clicked()
+                                {
+                                    chosen_action = ContextMenuAction::SwitchButton(idx);
+                                    should_close = true;
+                                }
+
+                                if draw_context_toggle_row(
+                                    ui,
+                                    MenuIcon::MuteOutput,
+                                    "Mute Device",
+                                    is_muted,
+                                    Color32::from_rgb(239, 68, 68),
+                                    Some("Mid-Click"),
+                                    theme,
+                                )
+                                .clicked()
+                                {
+                                    chosen_action = ContextMenuAction::ToggleMuteButton(idx);
+                                }
+
+                                if draw_context_action_row(
+                                    ui,
+                                    MenuIcon::Customize,
+                                    "Customize",
+                                    Some("Edit"),
+                                    None,
+                                    false,
+                                    false,
+                                    theme,
+                                )
+                                .clicked()
+                                {
+                                    chosen_action = ContextMenuAction::EditButton(idx);
+                                    should_close = true;
+                                }
+
+                                if draw_context_action_row(
+                                    ui,
+                                    MenuIcon::Duplicate,
+                                    "Duplicate",
+                                    Some("Copy"),
+                                    None,
+                                    false,
+                                    false,
+                                    theme,
+                                )
+                                .clicked()
+                                {
+                                    chosen_action = ContextMenuAction::DuplicateButton(idx);
+                                    should_close = true;
+                                }
+
+                                if draw_context_action_row(
+                                    ui,
+                                    MenuIcon::Delete,
+                                    "Delete",
+                                    None,
+                                    None,
+                                    false,
+                                    true,
+                                    theme,
+                                )
+                                .clicked()
+                                {
+                                    chosen_action = ContextMenuAction::DeleteButton(idx);
+                                    should_close = true;
+                                }
+                            });
+
+                            ui.add_space(6.0);
                         }
 
-                        if draw_context_toggle_row(
-                            ui,
-                            "Mute This Device",
-                            is_muted,
-                            Color32::from_rgb(239, 68, 68),
-                            Some("Mid-Click"),
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            chosen_action = ContextMenuAction::ToggleMuteButton(idx);
-                        }
+                        group_frame.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
 
-                        if draw_context_action_row(
-                            ui,
-                            "Customize Button…",
-                            Some("Edit"),
-                            None,
-                            false,
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            chosen_action = ContextMenuAction::EditButton(idx);
-                            should_close = true;
-                        }
+                            if draw_context_action_row(
+                                ui,
+                                MenuIcon::AddDevice,
+                                "Add Device",
+                                Some("New"),
+                                None,
+                                false,
+                                false,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::AddButton;
+                                should_close = true;
+                            }
 
-                        if draw_context_action_row(
-                            ui,
-                            "Duplicate Button",
-                            Some("Copy"),
-                            None,
-                            false,
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            chosen_action = ContextMenuAction::DuplicateButton(idx);
-                            should_close = true;
-                        }
+                            if draw_context_action_row(
+                                ui,
+                                MenuIcon::Mixer,
+                                "Mini Mixer",
+                                Some("Apps & Ch"),
+                                None,
+                                true,
+                                false,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::OpenMiniMixer;
+                                should_close = true;
+                            }
 
-                        if draw_context_action_row(
-                            ui,
-                            "Delete Button",
-                            None,
-                            None,
-                            true,
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            chosen_action = ContextMenuAction::DeleteButton(idx);
-                            should_close = true;
-                        }
-                    });
+                            if draw_context_action_row(
+                                ui,
+                                MenuIcon::Visualizer,
+                                "Visualizer Studio",
+                                Some(config.window.visualizer_style.display_name()),
+                                None,
+                                true,
+                                false,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::OpenVisualizerPicker;
+                                should_close = true;
+                            }
 
-                    ui.add_space(6.0);
+                            let (div_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 5.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(div_rect.left() + 4.0, div_rect.center().y),
+                                    Pos2::new(div_rect.right() - 4.0, div_rect.center().y),
+                                ],
+                                Stroke::new(1.0, divider_col),
+                            );
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::MuteOutput,
+                                "Mute Outputs",
+                                outputs_muted,
+                                Color32::from_rgb(239, 68, 68),
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleMuteOutputs;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::MuteMic,
+                                "Mute Microphones",
+                                inputs_muted,
+                                Color32::from_rgb(239, 68, 68),
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleMuteInputs;
+                            }
+                        });
+                    }
+                    ContextMenuTab::Look => {
+                        group_frame.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::Frameless,
+                                "Frameless Mode",
+                                minimalist_mode,
+                                tab_accent,
+                                Some("F2"),
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleMinimalist;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::DarkMode,
+                                "Dark Mode",
+                                dark_mode,
+                                tab_accent,
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleTheme;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::Labels,
+                                "Button Labels",
+                                labels_shown,
+                                tab_accent,
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleLabels;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::CompactStrip,
+                                "Compact Strip",
+                                compact_strip_mode,
+                                tab_accent,
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleCompactStrip;
+                            }
+
+                            let (div_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 5.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(div_rect.left() + 4.0, div_rect.center().y),
+                                    Pos2::new(div_rect.right() - 4.0, div_rect.center().y),
+                                ],
+                                Stroke::new(1.0, divider_col),
+                            );
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::Visualizer,
+                                "Audio Visualizer",
+                                vu_meter_shown,
+                                Color32::from_rgb(34, 197, 94),
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleVuMeter;
+                            }
+
+                            if draw_context_action_row(
+                                ui,
+                                MenuIcon::Customize,
+                                "Visualizer Style",
+                                Some(config.window.visualizer_style.display_name()),
+                                None,
+                                true,
+                                false,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::OpenVisualizerPicker;
+                                should_close = true;
+                            }
+                        });
+                    }
+                    ContextMenuTab::Window => {
+                        group_frame.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::AlwaysOnTop,
+                                "Always on Top",
+                                always_on_top,
+                                tab_accent,
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleAlwaysOnTop;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::LockLayout,
+                                "Lock Layout",
+                                layout_locked,
+                                Color32::from_rgb(245, 158, 11),
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleLayoutLock;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::EdgeSnap,
+                                "Edge Snapping",
+                                magnetic_snap,
+                                tab_accent,
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleMagneticSnap;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::AutoHideDock,
+                                "Auto-Hide Dock",
+                                dock_auto_hide,
+                                tab_accent,
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleDockAutoHide;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::AutoSwitch,
+                                "Auto-Switch",
+                                watchdog_enabled,
+                                Color32::from_rgb(34, 197, 94),
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleWatchdog;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::TrayOnly,
+                                "Tray Only",
+                                hide_from_taskbar,
+                                tab_accent,
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleHideFromTaskbar;
+                            }
+
+                            if draw_context_toggle_row(
+                                ui,
+                                MenuIcon::Startup,
+                                "Start with Windows",
+                                launch_at_startup,
+                                tab_accent,
+                                None,
+                                theme,
+                            )
+                            .clicked()
+                            {
+                                chosen_action = ContextMenuAction::ToggleLaunchAtStartup;
+                            }
+                        });
+                    }
                 }
 
-                // ── Section 2: Add Button & Audio Routing ───────────────────────────
-                group_frame.show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-
-                    if draw_context_action_row(
-                        ui,
-                        "Add New Audio Button…",
-                        Some("+ New"),
-                        None,
-                        false,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::AddButton;
-                        should_close = true;
-                    }
-
-                    // Hairline divider
-                    let (div_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 5.0),
-                        Sense::hover(),
-                    );
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(div_rect.left() + 4.0, div_rect.center().y),
-                            Pos2::new(div_rect.right() - 4.0, div_rect.center().y),
-                        ],
-                        Stroke::new(1.0, divider_col),
-                    );
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Mute All Outputs",
-                        outputs_muted,
-                        Color32::from_rgb(239, 68, 68),
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleMuteOutputs;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Mute All Microphones",
-                        inputs_muted,
-                        Color32::from_rgb(239, 68, 68),
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleMuteInputs;
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // ── Section 3: Workspace & View Toggles ─────────────────────────────
-                group_frame.show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Minimalist Frameless Mode",
-                        minimalist_mode,
-                        default_accent,
-                        Some("F2"),
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleMinimalist;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Dark Mode (Matte Obsidian)",
-                        dark_mode,
-                        default_accent,
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleTheme;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Show Text Labels",
-                        labels_shown,
-                        default_accent,
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleLabels;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Audio Visualizer",
-                        vu_meter_shown,
-                        Color32::from_rgb(34, 197, 94),
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleVuMeter;
-                    }
-
-                    let style_pill = format!("{} ▸", config.window.visualizer_style.display_name());
-                    if draw_context_action_row(
-                        ui,
-                        "Visualizer Style…",
-                        Some(&style_pill),
-                        None,
-                        false,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::OpenVisualizerPicker;
-                        should_close = true;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Always on Top",
-                        always_on_top,
-                        default_accent,
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleAlwaysOnTop;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Compact Horizontal Strip",
-                        compact_strip_mode,
-                        default_accent,
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleCompactStrip;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Magnetic Edge Snapping",
-                        magnetic_snap,
-                        default_accent,
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleMagneticSnap;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Dock / Auto-Hide on Edge",
-                        dock_auto_hide,
-                        default_accent,
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleDockAutoHide;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Auto-Switch Watchdog",
-                        watchdog_enabled,
-                        Color32::from_rgb(34, 197, 94),
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleWatchdog;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Hide from Taskbar (Tray Only)",
-                        hide_from_taskbar,
-                        default_accent,
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleHideFromTaskbar;
-                    }
-
-                    if draw_context_toggle_row(
-                        ui,
-                        "Launch at Windows Startup",
-                        launch_at_startup,
-                        default_accent,
-                        None,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        chosen_action = ContextMenuAction::ToggleLaunchAtStartup;
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // ── Section 4: Footer Actions (Hide to Tray / Quit Lyre) ─────────────
+                // ── Pinned Footer Actions (Hide to Tray / Quit Lyre) ─────────────────
+                let remaining = (ui.available_height() - 32.0).max(6.0);
+                ui.add_space(remaining);
                 ui.columns(2, |cols| {
                     if draw_context_footer_button(&mut cols[0], "Hide to Tray", false, theme)
                         .clicked()
@@ -2563,18 +2791,23 @@ pub fn render_context_menu_viewport(
         ctx.request_repaint();
     } else {
         menu_state.just_opened = false;
+        menu_state.active_tab = tab_next;
         editor.context_menu = Some(menu_state);
     }
 
     chosen_action
 }
 
-/// Draws a sleek **Linear / Raycast Matte Obsidian** action row inside the context window.
+/// Draws a sleek **Linear / Raycast Matte Obsidian** action row with a crisp vector icon
+/// and optional right-hand pill badge + vector chevron (`>`).
+#[allow(clippy::too_many_arguments)]
 fn draw_context_action_row(
     ui: &mut Ui,
+    icon: MenuIcon,
     label: &str,
     right_badge: Option<&str>,
     accent_dot: Option<Color32>,
+    has_chevron: bool,
     destructive: bool,
     theme: ThemeMode,
 ) -> egui::Response {
@@ -2584,12 +2817,13 @@ fn draw_context_action_row(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let (hover_bg, hover_border, text_col, badge_bg, badge_fg) = match theme {
+    let (hover_bg, hover_border, text_col, icon_col, badge_bg, badge_fg) = match theme {
         ThemeMode::Dark => {
             if destructive {
                 (
                     Color32::from_rgba_unmultiplied(239, 68, 68, 30),
                     Color32::from_rgba_unmultiplied(239, 68, 68, 120),
+                    Color32::from_rgb(248, 113, 113),
                     Color32::from_rgb(248, 113, 113),
                     Color32::from_rgb(32, 36, 45),
                     Color32::from_rgb(156, 163, 175),
@@ -2603,6 +2837,11 @@ fn draw_context_action_row(
                     } else {
                         Color32::from_rgb(228, 231, 239)
                     },
+                    if resp.hovered() {
+                        Color32::from_rgb(226, 232, 240)
+                    } else {
+                        Color32::from_rgb(140, 149, 168)
+                    },
                     Color32::from_rgb(29, 32, 40),
                     Color32::from_rgb(148, 155, 172),
                 )
@@ -2614,6 +2853,7 @@ fn draw_context_action_row(
                     Color32::from_rgba_unmultiplied(220, 38, 38, 22),
                     Color32::from_rgba_unmultiplied(220, 38, 38, 100),
                     Color32::from_rgb(210, 32, 32),
+                    Color32::from_rgb(210, 32, 32),
                     Color32::from_rgb(232, 235, 244),
                     Color32::from_rgb(95, 100, 114),
                 )
@@ -2622,6 +2862,11 @@ fn draw_context_action_row(
                     Color32::from_rgb(235, 238, 246),
                     Color32::from_rgb(206, 212, 224),
                     Color32::from_rgb(22, 24, 30),
+                    if resp.hovered() {
+                        Color32::from_rgb(30, 41, 59)
+                    } else {
+                        Color32::from_rgb(100, 110, 128)
+                    },
                     Color32::from_rgb(234, 237, 245),
                     Color32::from_rgb(95, 100, 114),
                 )
@@ -2636,10 +2881,15 @@ fn draw_context_action_row(
             .rect_stroke(rect, rounding, Stroke::new(1.0, hover_border));
     }
 
-    // Keep every row label strictly aligned on the same left column (`left + 8.0`);
-    // render any status/accent dot neatly inside the right pill badge.
+    draw_menu_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        icon,
+        icon_col,
+    );
+
     ui.painter().text(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
+        Pos2::new(rect.left() + 28.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::new(12.0, FontFamily::Proportional),
@@ -2652,43 +2902,56 @@ fn draw_context_action_row(
             .painter()
             .layout_no_wrap(badge.to_string(), font.clone(), badge_fg);
         let dot_extra = if accent_dot.is_some() { 10.0 } else { 0.0 };
-        let bw = galley.size().x + 10.0 + dot_extra;
+        let chev_extra = if has_chevron { 10.0 } else { 0.0 };
+        let bw = galley.size().x + 10.0 + dot_extra + chev_extra;
         let badge_rect = Rect::from_center_size(
             Pos2::new(rect.right() - bw * 0.5 - 6.0, rect.center().y),
-            Vec2::new(bw, 16.0),
+            Vec2::new(bw, 17.0),
         );
         ui.painter()
             .rect_filled(badge_rect, Rounding::same(4.0), badge_bg);
-        if let Some(dot_color) = accent_dot {
+        let text_x = if let Some(dot_color) = accent_dot {
             ui.painter().circle_filled(
                 Pos2::new(badge_rect.left() + 7.0, badge_rect.center().y),
                 3.0,
                 dot_color,
             );
-            ui.painter().text(
-                Pos2::new(badge_rect.left() + 13.5, badge_rect.center().y),
-                Align2::LEFT_CENTER,
-                badge,
-                font,
-                badge_fg,
-            );
+            badge_rect.left() + 13.5
         } else {
-            ui.painter().text(
-                badge_rect.center(),
-                Align2::CENTER_CENTER,
-                badge,
-                font,
+            badge_rect.left() + 5.0
+        };
+        ui.painter().text(
+            Pos2::new(text_x, badge_rect.center().y),
+            Align2::LEFT_CENTER,
+            badge,
+            font,
+            badge_fg,
+        );
+        if has_chevron {
+            draw_chevron_right(
+                ui.painter(),
+                Pos2::new(badge_rect.right() - 6.5, badge_rect.center().y),
+                7.0,
                 badge_fg,
             );
         }
+    } else if has_chevron {
+        draw_chevron_right(
+            ui.painter(),
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            8.0,
+            badge_fg,
+        );
     }
 
     resp
 }
 
-/// Draws a sleek **Linear / Raycast Matte Obsidian** toggle row with an inline pill switch.
+/// Draws a sleek **Linear / Raycast Matte Obsidian** toggle row with a crisp vector icon & pill switch.
+#[allow(clippy::too_many_arguments)]
 fn draw_context_toggle_row(
     ui: &mut Ui,
+    icon: MenuIcon,
     label: &str,
     active: bool,
     active_accent: Color32,
@@ -2701,7 +2964,7 @@ fn draw_context_toggle_row(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let (hover_bg, hover_border, text_col, badge_bg, badge_fg) = match theme {
+    let (hover_bg, hover_border, text_col, icon_col, badge_bg, badge_fg) = match theme {
         ThemeMode::Dark => (
             Color32::from_rgb(30, 34, 43),
             Color32::from_rgb(50, 56, 70),
@@ -2710,6 +2973,13 @@ fn draw_context_toggle_row(
             } else {
                 Color32::from_rgb(218, 222, 232)
             },
+            if active {
+                active_accent
+            } else if resp.hovered() {
+                Color32::from_rgb(215, 222, 236)
+            } else {
+                Color32::from_rgb(138, 147, 166)
+            },
             Color32::from_rgb(29, 32, 40),
             Color32::from_rgb(142, 148, 164),
         ),
@@ -2717,6 +2987,11 @@ fn draw_context_toggle_row(
             Color32::from_rgb(235, 238, 246),
             Color32::from_rgb(206, 212, 224),
             Color32::from_rgb(22, 24, 30),
+            if active {
+                active_accent
+            } else {
+                Color32::from_rgb(100, 110, 128)
+            },
             Color32::from_rgb(234, 237, 245),
             Color32::from_rgb(95, 100, 114),
         ),
@@ -2729,8 +3004,15 @@ fn draw_context_toggle_row(
             .rect_stroke(rect, rounding, Stroke::new(1.0, hover_border));
     }
 
+    draw_menu_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        icon,
+        icon_col,
+    );
+
     ui.painter().text(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
+        Pos2::new(rect.left() + 28.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::new(12.0, FontFamily::Proportional),
@@ -3026,17 +3308,17 @@ pub fn render_visualizer_picker_viewport(
                     title_col,
                 );
 
-                // Live Audio / Demo Loop status pill
+                // Live Audio / Demo Loop status pill (crisp vector dot, zero Unicode glyphs)
                 let (pill_text, pill_col) = if is_live_audio {
-                    ("● LIVE AUDIO", Color32::from_rgb(34, 197, 94))
+                    ("LIVE AUDIO", Color32::from_rgb(34, 197, 94))
                 } else {
-                    ("● LIVE PREVIEW", Color32::from_rgb(56, 189, 248))
+                    ("LIVE PREVIEW", Color32::from_rgb(56, 189, 248))
                 };
                 let pill_font = FontId::new(9.5, FontFamily::Proportional);
                 let pill_galley = ui
                     .painter()
                     .layout_no_wrap(pill_text.to_string(), pill_font.clone(), pill_col);
-                let pill_w = pill_galley.size().x + 12.0;
+                let pill_w = pill_galley.size().x + 20.0;
                 let pill_rect = Rect::from_min_size(
                     Pos2::new(hdr_rect.right() - 28.0 - pill_w, hdr_rect.center().y - 9.0),
                     Vec2::new(pill_w, 18.0),
@@ -3059,9 +3341,14 @@ pub fn render_visualizer_picker_viewport(
                         ),
                     ),
                 );
+                ui.painter().circle_filled(
+                    Pos2::new(pill_rect.left() + 8.0, pill_rect.center().y),
+                    2.6,
+                    pill_col,
+                );
                 ui.painter().text(
-                    pill_rect.center(),
-                    Align2::CENTER_CENTER,
+                    Pos2::new(pill_rect.left() + 14.0, pill_rect.center().y),
+                    Align2::LEFT_CENTER,
                     pill_text,
                     pill_font,
                     pill_col,
@@ -3111,6 +3398,7 @@ pub fn render_visualizer_picker_viewport(
                 toggle_frame.show(ui, |ui| {
                     if draw_context_toggle_row(
                         ui,
+                        MenuIcon::Visualizer,
                         "Enable Background Visualizer",
                         config.window.show_vu_meter,
                         Color32::from_rgb(34, 197, 94),
@@ -3393,4 +3681,693 @@ fn draw_visualizer_preview_card(
     );
 
     resp
+}
+
+/// Renders the standalone **Linear / Raycast Matte Obsidian — Mini Mixer** floating popover
+/// with two tabs:
+/// - **Apps:** Live per-app Windows CoreAudio volume sliders, live mini peak bars, & 1-click mute.
+/// - **Channels:** SteelSeries Sonar `Master`, `Game`, `Media`, `Aux`, and `Mic` sliders & mute
+///   (no ChatMix, leaving hardware headset dials completely untouched).
+pub fn render_mini_mixer_viewport(
+    ctx: &egui::Context,
+    config: &AppConfig,
+    audio: &mut AudioEngine,
+    editor: &mut EditorState,
+) {
+    if !editor.mini_mixer_open {
+        return;
+    }
+
+    let viewport_id = mini_mixer_viewport_id();
+    let theme = config.window.theme_mode;
+    let first_frame = !editor.mini_mixer_was_open;
+    let spawn_pos = editor.mini_mixer_pos;
+
+    // Poll live audio sessions / Sonar channels only while the popover is open
+    let now = Instant::now();
+    match editor.mini_mixer_tab {
+        MiniMixerTab::Apps => {
+            let needs_refresh = editor
+                .mini_mixer_apps_at
+                .map(|ts| now.duration_since(ts) >= Duration::from_millis(85))
+                .unwrap_or(true);
+            if needs_refresh {
+                editor.mini_mixer_apps = audio.list_app_audio_sessions();
+                editor.mini_mixer_apps_at = Some(now);
+            }
+        }
+        MiniMixerTab::Channels => {
+            let needs_refresh = editor
+                .mini_mixer_channels_at
+                .map(|ts| now.duration_since(ts) >= Duration::from_millis(450))
+                .unwrap_or(true);
+            if needs_refresh {
+                if let Some(chs) = audio.query_sonar_channel_volumes() {
+                    editor.mini_mixer_channels = chs;
+                } else {
+                    editor.mini_mixer_channels.clear();
+                }
+                editor.mini_mixer_channels_at = Some(now);
+            }
+        }
+    }
+
+    let mut builder = ViewportBuilder::default()
+        .with_title("Lyre — Mini Mixer")
+        .with_inner_size([MINI_MIXER_WIDTH, MINI_MIXER_HEIGHT])
+        .with_min_inner_size([MINI_MIXER_WIDTH, MINI_MIXER_HEIGHT])
+        .with_max_inner_size([MINI_MIXER_WIDTH, MINI_MIXER_HEIGHT])
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_always_on_top()
+        .with_taskbar(false);
+
+    if let Some([x, y]) = spawn_pos {
+        builder = builder.with_position([x, y]);
+    }
+
+    let mut should_close = false;
+    let mut tab_next = editor.mini_mixer_tab;
+    let mut pending_app_vol: Vec<(u32, f32)> = Vec::new();
+    let mut pending_app_mute: Vec<(u32, bool)> = Vec::new();
+    let mut pending_ch_vol: Vec<(&'static str, f32)> = Vec::new();
+    let mut pending_ch_mute: Vec<(&'static str, bool)> = Vec::new();
+
+    let accent_rgb = config
+        .buttons
+        .iter()
+        .find(|b| audio.is_device_active(&b.device_id, b.direction))
+        .and_then(|b| parse_hex_color(&b.color_hex))
+        .unwrap_or([56, 189, 248]);
+    let accent_col = Color32::from_rgb(accent_rgb[0], accent_rgb[1], accent_rgb[2]);
+
+    let apps_snapshot = editor.mini_mixer_apps.clone();
+    let channels_snapshot = editor.mini_mixer_channels.clone();
+    let mut icon_cache = std::mem::take(&mut editor.app_icon_cache);
+
+    ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
+        if first_frame || vp_ctx.style().visuals.dark_mode != (theme == ThemeMode::Dark) {
+            apply_theme(vp_ctx, theme);
+        }
+
+        if first_frame {
+            if let Some([x, y]) = spawn_pos {
+                vp_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+            }
+            vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                MINI_MIXER_WIDTH,
+                MINI_MIXER_HEIGHT,
+            )));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+
+        if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            should_close = true;
+        }
+
+        let (canvas_bg, outer_border, pill_bg, title_col, sub_col) = match theme {
+            ThemeMode::Dark => (
+                Color32::from_rgb(13, 15, 20),
+                Color32::from_rgb(46, 52, 68),
+                Color32::from_rgb(20, 23, 31),
+                Color32::from_rgb(241, 245, 249),
+                Color32::from_rgb(138, 148, 168),
+            ),
+            ThemeMode::Light => (
+                Color32::from_rgb(244, 246, 250),
+                Color32::from_rgb(206, 212, 226),
+                Color32::from_rgb(232, 236, 244),
+                Color32::from_rgb(15, 23, 42),
+                Color32::from_rgb(100, 112, 132),
+            ),
+        };
+
+        let outer_frame = egui::Frame::none()
+            .fill(canvas_bg)
+            .stroke(Stroke::new(1.0, outer_border))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(14.0, 12.0));
+
+        egui::CentralPanel::default()
+            .frame(outer_frame)
+            .show(vp_ctx, |ui| {
+                // ── Draggable Header Bar ──────────────────────────────────────────
+                let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 28.0),
+                    Sense::click_and_drag(),
+                );
+                if hdr_resp.drag_started_by(egui::PointerButton::Primary) {
+                    vp_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                ui.painter().text(
+                    Pos2::new(hdr_rect.left() + 2.0, hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Mini Mixer",
+                    FontId::new(14.0, FontFamily::Proportional),
+                    title_col,
+                );
+
+                // Close `×` button
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(hdr_rect.right() - 10.0, hdr_rect.center().y),
+                    Vec2::splat(20.0),
+                );
+                let close_resp =
+                    ui.interact(close_rect, ui.id().with("mixer_close"), Sense::click());
+                if close_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        close_rect,
+                        Rounding::same(5.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                    );
+                }
+                ui.painter().text(
+                    close_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::new(15.0, FontFamily::Proportional),
+                    if close_resp.hovered() {
+                        title_col
+                    } else {
+                        sub_col
+                    },
+                );
+                if close_resp.clicked() {
+                    should_close = true;
+                }
+
+                ui.add_space(6.0);
+
+                // ── Segmented Tab Switcher: `Apps` | `Channels` ───────────────────
+                let (seg_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 28.0),
+                    Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(seg_rect, Rounding::same(8.0), pill_bg);
+                ui.painter()
+                    .rect_stroke(seg_rect, Rounding::same(8.0), Stroke::new(1.0, outer_border));
+
+                let half_w = (seg_rect.width() - 6.0) * 0.5;
+                for (i, (tab, label)) in [
+                    (MiniMixerTab::Apps, format!("Apps ({})", apps_snapshot.len())),
+                    (MiniMixerTab::Channels, "Sonar Channels".to_string()),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let btn_rect = Rect::from_min_size(
+                        Pos2::new(seg_rect.left() + 3.0 + (i as f32) * half_w, seg_rect.top() + 3.0),
+                        Vec2::new(half_w, seg_rect.height() - 6.0),
+                    );
+                    let resp = ui.interact(btn_rect, ui.id().with(("mixer_tab", i)), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let selected = tab_next == tab;
+                    if selected {
+                        ui.painter().rect_filled(
+                            btn_rect,
+                            Rounding::same(6.0),
+                            Color32::from_rgba_unmultiplied(
+                                accent_col.r(),
+                                accent_col.g(),
+                                accent_col.b(),
+                                if theme == ThemeMode::Dark { 34 } else { 28 },
+                            ),
+                        );
+                        ui.painter().rect_stroke(
+                            btn_rect,
+                            Rounding::same(6.0),
+                            Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(
+                                    accent_col.r(),
+                                    accent_col.g(),
+                                    accent_col.b(),
+                                    135,
+                                ),
+                            ),
+                        );
+                    }
+                    ui.painter().text(
+                        btn_rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::new(11.5, FontFamily::Proportional),
+                        if selected { title_col } else { sub_col },
+                    );
+                    if resp.clicked() {
+                        tab_next = tab;
+                    }
+                }
+
+                ui.add_space(10.0);
+
+                // ── Scrollable Sliders Area ───────────────────────────────────────
+                let scroll_h = (ui.available_height() - 22.0).max(120.0);
+                ScrollArea::vertical()
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 7.0;
+
+                        match tab_next {
+                            MiniMixerTab::Apps => {
+                                if apps_snapshot.is_empty() {
+                                    ui.add_space(40.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new("No active app audio sessions right now")
+                                                .size(12.0)
+                                                .color(sub_col),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "Play audio in Chrome, Spotify, Discord, or a game to control it here",
+                                            )
+                                            .size(10.5)
+                                            .color(sub_col),
+                                        );
+                                    });
+                                } else {
+                                    for app in &apps_snapshot {
+                                        let row_accent = if app.is_active {
+                                            accent_col
+                                        } else {
+                                            Color32::from_rgb(100, 116, 139)
+                                        };
+                                        // Lazily extract & cache the real Windows .exe icon once per app
+                                        let app_tex: Option<TextureHandle> =
+                                            app.exe_path.as_ref().and_then(|path| {
+                                                icon_cache
+                                                    .entry(path.clone())
+                                                    .or_insert_with(|| {
+                                                        let (rgba, w, h) =
+                                                            extract_exe_icon_rgba(path)?;
+                                                        let img =
+                                                            egui::ColorImage::from_rgba_unmultiplied(
+                                                                [w, h],
+                                                                &rgba,
+                                                            );
+                                                        Some(vp_ctx.load_texture(
+                                                            format!("mixer_app_icon_{path}"),
+                                                            img,
+                                                            egui::TextureOptions::LINEAR,
+                                                        ))
+                                                    })
+                                                    .clone()
+                                            });
+                                        let (new_vol, mute_clicked) = draw_mixer_slider_row(
+                                            ui,
+                                            ui.id().with(("app_mix", app.pid)),
+                                            &app.name,
+                                            app_tex.as_ref(),
+                                            MenuIcon::SystemSounds,
+                                            app.volume,
+                                            app.muted,
+                                            app.peak,
+                                            app.is_active,
+                                            row_accent,
+                                            theme,
+                                        );
+                                        if let Some(v) = new_vol {
+                                            pending_app_vol.push((app.pid, v));
+                                        }
+                                        if mute_clicked {
+                                            pending_app_mute.push((app.pid, !app.muted));
+                                        }
+                                    }
+                                }
+                            }
+                            MiniMixerTab::Channels => {
+                                if channels_snapshot.is_empty() {
+                                    ui.add_space(40.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new("SteelSeries Sonar is not currently running")
+                                                .size(12.0)
+                                                .color(sub_col),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Launch SteelSeries GG Sonar to control Master, Game, Media, Aux, and Mic")
+                                                .size(10.5)
+                                                .color(sub_col),
+                                        );
+                                    });
+                                } else {
+                                    for ch in &channels_snapshot {
+                                        let (ch_col, ch_icon) = match ch.role {
+                                            "Master" => (Color32::from_rgb(56, 189, 248), MenuIcon::ChannelMaster),
+                                            "game" => (Color32::from_rgb(34, 197, 94), MenuIcon::ChannelGame),
+                                            "media" => (Color32::from_rgb(168, 85, 247), MenuIcon::ChannelMedia),
+                                            "aux" => (Color32::from_rgb(245, 158, 11), MenuIcon::ChannelAux),
+                                            "chatCapture" => (Color32::from_rgb(236, 72, 153), MenuIcon::ChannelMic),
+                                            _ => (accent_col, MenuIcon::ChannelMaster),
+                                        };
+                                        let (new_vol, mute_clicked) = draw_mixer_slider_row(
+                                            ui,
+                                            ui.id().with(("sonar_ch", ch.role)),
+                                            ch.label,
+                                            None,
+                                            ch_icon,
+                                            ch.volume,
+                                            ch.muted,
+                                            0.0,
+                                            !ch.muted,
+                                            ch_col,
+                                            theme,
+                                        );
+                                        if let Some(v) = new_vol {
+                                            pending_ch_vol.push((ch.role, v));
+                                        }
+                                        if mute_clicked {
+                                            pending_ch_mute.push((ch.role, !ch.muted));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Drag or scroll any slider · Click speaker to mute · Esc to close")
+                        .size(10.0)
+                        .color(sub_col),
+                );
+            });
+
+        // Smooth live peak refresh while Apps tab is open
+        vp_ctx.request_repaint_after(Duration::from_millis(if tab_next == MiniMixerTab::Apps {
+            65
+        } else {
+            250
+        }));
+
+        if should_close {
+            vp_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    });
+
+    editor.app_icon_cache = icon_cache;
+
+    if tab_next != editor.mini_mixer_tab {
+        editor.mini_mixer_tab = tab_next;
+        editor.mini_mixer_apps_at = None;
+        editor.mini_mixer_channels_at = None;
+    }
+
+    // Apply volume / mute changes immediately with optimistic local state update
+    for (pid, vol) in pending_app_vol {
+        let _ = audio.set_app_session_volume(pid, vol);
+        if let Some(app) = editor.mini_mixer_apps.iter_mut().find(|a| a.pid == pid) {
+            app.volume = vol;
+        }
+    }
+    for (pid, muted) in pending_app_mute {
+        let _ = audio.set_app_session_mute(pid, muted);
+        if let Some(app) = editor.mini_mixer_apps.iter_mut().find(|a| a.pid == pid) {
+            app.muted = muted;
+        }
+    }
+    for (role, vol) in pending_ch_vol {
+        let _ = audio.set_sonar_channel_volume(role, vol);
+        if let Some(ch) = editor.mini_mixer_channels.iter_mut().find(|c| c.role == role) {
+            ch.volume = vol;
+        }
+    }
+    for (role, muted) in pending_ch_mute {
+        let _ = audio.set_sonar_channel_mute(role, muted);
+        if let Some(ch) = editor.mini_mixer_channels.iter_mut().find(|c| c.role == role) {
+            ch.muted = muted;
+        }
+    }
+
+    if should_close {
+        editor.mini_mixer_open = false;
+        editor.mini_mixer_was_open = false;
+    } else {
+        editor.mini_mixer_was_open = true;
+    }
+}
+
+/// Renders one sleek Matte Obsidian mixer row (`App/Channel Icon + Label | Interactive Slider w/ Live Peak | % | Mute Btn`).
+#[allow(clippy::too_many_arguments)]
+fn draw_mixer_slider_row(
+    ui: &mut Ui,
+    id: egui::Id,
+    label: &str,
+    app_icon: Option<&TextureHandle>,
+    fallback_icon: MenuIcon,
+    volume: f32,
+    muted: bool,
+    live_peak: f32,
+    is_active: bool,
+    accent: Color32,
+    theme: ThemeMode,
+) -> (Option<f32>, bool) {
+    let row_w = ui.available_width();
+    let row_h = 54.0;
+    let (card_rect, card_resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+
+    let (card_bg, card_border, track_bg, text_col, sub_col) = match theme {
+        ThemeMode::Dark => (
+            Color32::from_rgb(20, 23, 31),
+            Color32::from_rgb(38, 43, 56),
+            Color32::from_rgb(30, 34, 46),
+            Color32::from_rgb(241, 245, 249),
+            Color32::from_rgb(138, 148, 168),
+        ),
+        ThemeMode::Light => (
+            Color32::from_rgb(255, 255, 255),
+            Color32::from_rgb(218, 222, 234),
+            Color32::from_rgb(226, 230, 240),
+            Color32::from_rgb(15, 23, 42),
+            Color32::from_rgb(100, 112, 132),
+        ),
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(card_rect, Rounding::same(9.0), card_bg);
+    painter.rect_stroke(card_rect, Rounding::same(9.0), Stroke::new(1.0, card_border));
+
+    // Left icon well (`22x22` rounded badge holding either real .exe icon or crisp channel vector icon)
+    let icon_well = Rect::from_min_size(
+        Pos2::new(card_rect.left() + 9.0, card_rect.center().y - 12.0),
+        Vec2::splat(24.0),
+    );
+    let well_bg = match theme {
+        ThemeMode::Dark => Color32::from_rgb(26, 30, 41),
+        ThemeMode::Light => Color32::from_rgb(236, 240, 248),
+    };
+    painter.rect_filled(icon_well, Rounding::same(6.0), well_bg);
+    if let Some(tex) = app_icon {
+        let img_rect = icon_well.shrink(3.0);
+        let tint = if muted {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+        } else {
+            Color32::WHITE
+        };
+        painter.image(
+            tex.id(),
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            tint,
+        );
+    } else {
+        let ic_col = if muted { sub_col } else { accent };
+        draw_menu_icon(painter, icon_well.center(), fallback_icon, ic_col);
+    }
+
+    let content_left = icon_well.right() + 9.0;
+
+    // Top line: active emerald dot + name + percentage readout
+    let top_y = card_rect.top() + 15.0;
+    let mut name_x = content_left;
+    if is_active && !muted {
+        painter.circle_filled(
+            Pos2::new(name_x + 3.0, top_y),
+            2.6,
+            Color32::from_rgb(34, 197, 94),
+        );
+        name_x += 10.0;
+    }
+    painter.text(
+        Pos2::new(name_x, top_y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(11.8, FontFamily::Proportional),
+        if muted { sub_col } else { text_col },
+    );
+
+    let pct_text = if muted {
+        "MUTED".to_string()
+    } else {
+        format!("{}%", (volume * 100.0).round() as u32)
+    };
+    let pct_col = if muted {
+        Color32::from_rgb(239, 68, 68)
+    } else {
+        sub_col
+    };
+    painter.text(
+        Pos2::new(card_rect.right() - 10.0, top_y),
+        Align2::RIGHT_CENTER,
+        pct_text,
+        FontId::new(10.5, FontFamily::Proportional),
+        pct_col,
+    );
+
+    // Bottom line: studio slider track + 1-click mute button
+    let slider_y = card_rect.bottom() - 16.0;
+    let mute_rect = Rect::from_center_size(
+        Pos2::new(card_rect.right() - 19.0, slider_y),
+        Vec2::new(22.0, 20.0),
+    );
+    let mute_resp = ui.interact(mute_rect, id.with("mute"), Sense::click());
+    if mute_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let mute_bg = if muted {
+        Color32::from_rgba_unmultiplied(239, 68, 68, 38)
+    } else if mute_resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+    } else {
+        Color32::TRANSPARENT
+    };
+    painter.rect_filled(mute_rect, Rounding::same(5.0), mute_bg);
+    if muted {
+        painter.rect_stroke(
+            mute_rect,
+            Rounding::same(5.0),
+            Stroke::new(0.8, Color32::from_rgba_unmultiplied(239, 68, 68, 130)),
+        );
+    }
+    let spk_col = if muted {
+        Color32::from_rgb(248, 113, 113)
+    } else if mute_resp.hovered() {
+        text_col
+    } else {
+        sub_col
+    };
+    let sc = mute_rect.center();
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(sc.x - 3.5, sc.y), Vec2::new(3.0, 4.2)),
+        Rounding::same(0.6),
+        spk_col,
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(sc.x - 2.0, sc.y - 2.1),
+            Pos2::new(sc.x + 1.4, sc.y - 4.8),
+            Pos2::new(sc.x + 1.4, sc.y + 4.8),
+            Pos2::new(sc.x - 2.0, sc.y + 2.1),
+        ],
+        spk_col,
+        Stroke::NONE,
+    ));
+    if muted {
+        painter.line_segment(
+            [Pos2::new(sc.x + 3.0, sc.y - 2.8), Pos2::new(sc.x + 6.4, sc.y + 2.8)],
+            Stroke::new(1.25, spk_col),
+        );
+        painter.line_segment(
+            [Pos2::new(sc.x + 6.4, sc.y - 2.8), Pos2::new(sc.x + 3.0, sc.y + 2.8)],
+            Stroke::new(1.25, spk_col),
+        );
+    } else {
+        painter.line_segment(
+            [Pos2::new(sc.x + 3.5, sc.y - 2.2), Pos2::new(sc.x + 3.5, sc.y + 2.2)],
+            Stroke::new(1.15, spk_col),
+        );
+        painter.line_segment(
+            [Pos2::new(sc.x + 5.6, sc.y - 3.4), Pos2::new(sc.x + 5.6, sc.y + 3.4)],
+            Stroke::new(1.1, Color32::from_rgba_unmultiplied(spk_col.r(), spk_col.g(), spk_col.b(), 150)),
+        );
+    }
+
+    // Slider interactive track
+    let track_rect = Rect::from_min_max(
+        Pos2::new(content_left, slider_y - 3.0),
+        Pos2::new(mute_rect.left() - 10.0, slider_y + 3.0),
+    );
+    let slider_hit = track_rect.expand2(Vec2::new(4.0, 8.0));
+    let slider_resp = ui.interact(slider_hit, id.with("slider"), Sense::click_and_drag());
+    if slider_resp.hovered() || slider_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let mut new_vol = None;
+    if slider_resp.clicked() || slider_resp.dragged() {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            let t = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0);
+            let snapped = (t * 100.0).round() / 100.0;
+            if (snapped - volume).abs() >= 0.005 {
+                new_vol = Some(snapped);
+            }
+        }
+    } else if card_resp.hovered() || slider_resp.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 1.0 {
+            let delta = if scroll_y > 0.0 { 0.04 } else { -0.04 };
+            let next = ((volume + delta) * 100.0).round().clamp(0.0, 100.0) / 100.0;
+            if (next - volume).abs() >= 0.005 {
+                new_vol = Some(next);
+            }
+        }
+    }
+
+    let display_vol = new_vol.unwrap_or(volume).clamp(0.0, 1.0);
+    let fill_col = if muted {
+        Color32::from_rgb(100, 110, 130)
+    } else {
+        accent
+    };
+
+    painter.rect_filled(track_rect, Rounding::same(3.0), track_bg);
+
+    // Subtle live audio peak glow inside track
+    if live_peak > 0.01 && !muted {
+        let peak_w = track_rect.width() * (live_peak * display_vol).clamp(0.0, 1.0);
+        painter.rect_filled(
+            Rect::from_min_size(track_rect.min, Vec2::new(peak_w, track_rect.height())),
+            Rounding::same(3.0),
+            Color32::from_rgba_unmultiplied(34, 197, 94, 75),
+        );
+    }
+
+    let fill_w = (track_rect.width() * display_vol).max(0.0);
+    if fill_w > 1.0 {
+        painter.rect_filled(
+            Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_rect.height())),
+            Rounding::same(3.0),
+            fill_col,
+        );
+    }
+
+    // Crisp thumb knob
+    let thumb_x = track_rect.left() + fill_w;
+    let thumb_r = if slider_resp.hovered() || slider_resp.dragged() {
+        6.0
+    } else {
+        5.0
+    };
+    painter.circle_filled(
+        Pos2::new(thumb_x, slider_y),
+        thumb_r,
+        Color32::from_rgb(248, 250, 252),
+    );
+    painter.circle_stroke(
+        Pos2::new(thumb_x, slider_y),
+        thumb_r,
+        Stroke::new(1.2, fill_col),
+    );
+
+    (new_vol, mute_resp.clicked())
 }

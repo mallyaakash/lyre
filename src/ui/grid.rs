@@ -225,14 +225,16 @@ pub fn render_button_grid(
                     tracker.primary_pressed_btn_id = None;
                     tracker.primary_press_pos = None;
                     tracker.is_reordering = false;
-                    // Dragging the empty background / gap between cards moves the window
-                    triggered_event = GridEvent::StartWindowDrag;
+                    // Dragging the empty background / gap between cards moves the window (unless locked)
+                    if !config.window.layout_locked {
+                        triggered_event = GridEvent::StartWindowDrag;
+                    }
                 }
             }
         }
     }
 
-    if primary_down && !alt_held {
+    if primary_down && !alt_held && !config.window.layout_locked {
         if let (Some(ref drag_id), Some(origin), Some(curr_pos)) = (
             &tracker.primary_pressed_btn_id,
             tracker.primary_press_pos,
