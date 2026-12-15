@@ -47,6 +47,9 @@ pub struct ContextMenuState {
     pub had_focus: bool,
     /// Whether the context window needs initial positioning on this open cycle.
     pub just_opened: bool,
+    /// Deferred reveal counter (`0` = paint dark frame while hidden; `1` = reveal & focus; `2` = revealed).
+    /// Eliminates the brief white OS window flash before OpenGL swaps the first dark frame.
+    pub reveal_stage: u8,
 }
 
 /// Action triggered by interacting with the custom right-click context window.
@@ -171,6 +174,7 @@ impl EditorState {
             opened_at: Instant::now(),
             had_focus: false,
             just_opened: true,
+            reveal_stage: 0,
         });
     }
 
@@ -2076,6 +2080,7 @@ pub fn render_context_menu_viewport(
         .with_taskbar(false)
         .with_always_on_top()
         .with_resizable(false)
+        .with_visible(false)
         .with_inner_size([menu_w, menu_h])
         .with_position(Pos2::new(menu_state.spawn_pos[0], menu_state.spawn_pos[1]));
 
@@ -2083,6 +2088,7 @@ pub fn render_context_menu_viewport(
     let mut should_close = false;
     let mut tab_next = menu_state.active_tab;
     let just_opened = menu_state.just_opened;
+    let reveal_stage = menu_state.reveal_stage;
     let spawn_pos = menu_state.spawn_pos;
 
     let outputs_muted = audio.are_outputs_muted();
@@ -2126,6 +2132,10 @@ pub fn render_context_menu_viewport(
                 spawn_pos[1],
             )));
             vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(menu_w, menu_h)));
+            vp_ctx.request_repaint();
+        } else if reveal_stage == 1 {
+            // Reveal only after the first dark Matte Obsidian GPU frame has been painted (zero white flash!)
+            vp_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             vp_ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 
@@ -2135,8 +2145,9 @@ pub fn render_context_menu_viewport(
         }
         if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
             should_close = true;
-        } else if (menu_state.had_focus
-            || menu_state.opened_at.elapsed() > Duration::from_millis(320))
+        } else if reveal_stage >= 2
+            && (menu_state.had_focus
+                || menu_state.opened_at.elapsed() > Duration::from_millis(380))
             && focused == Some(false)
         {
             should_close = true;
@@ -2821,6 +2832,10 @@ pub fn render_context_menu_viewport(
         ctx.request_repaint();
     } else {
         menu_state.just_opened = false;
+        if menu_state.reveal_stage < 2 {
+            menu_state.reveal_stage += 1;
+            ctx.request_repaint();
+        }
         menu_state.active_tab = tab_next;
         editor.context_menu = Some(menu_state);
     }
@@ -3223,6 +3238,7 @@ pub fn render_visualizer_picker_viewport(
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
+        .with_visible(false)
         .with_taskbar(false);
 
     if let Some([x, y]) = spawn_pos {
@@ -3270,6 +3286,7 @@ pub fn render_visualizer_picker_viewport(
                 VISUALIZER_PICKER_WIDTH,
                 VISUALIZER_PICKER_HEIGHT,
             )));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             vp_ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 
@@ -3770,6 +3787,7 @@ pub fn render_mini_mixer_viewport(
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
+        .with_visible(false)
         .with_taskbar(false);
 
     if let Some([x, y]) = spawn_pos {
@@ -3808,6 +3826,7 @@ pub fn render_mini_mixer_viewport(
                 MINI_MIXER_WIDTH,
                 MINI_MIXER_HEIGHT,
             )));
+            vp_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             vp_ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 

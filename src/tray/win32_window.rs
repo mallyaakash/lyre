@@ -849,8 +849,28 @@ pub fn compute_same_monitor_cursor_menu_pos(
                 let min_y = work.top + margin;
                 let max_y = (work.bottom - px_h - margin).max(min_y);
 
-                let target_x = pt.x.clamp(min_x, max_x);
-                let target_y = pt.y.clamp(min_y, max_y);
+                let target_x = {
+                    let mut win = RECT::default();
+                    if GetWindowRect(hwnd, &mut win).is_ok() {
+                        let win_w = win.right - win.left;
+                        if win_w >= px_w {
+                            let win_min_x = win.left.max(min_x);
+                            let win_max_x = (win.right - px_w).min(max_x).max(win_min_x);
+                            pt.x.clamp(win_min_x, win_max_x)
+                        } else {
+                            // Window is narrower than the menu -> anchor flush with Lyre's left edge
+                            win.left.clamp(min_x, max_x)
+                        }
+                    } else {
+                        pt.x.clamp(min_x, max_x)
+                    }
+                };
+                // Open downward from cursor when there is room, otherwise flip cleanly upward
+                let target_y = if pt.y + px_h <= work.bottom - margin {
+                    pt.y.clamp(min_y, max_y)
+                } else {
+                    (pt.y - px_h).clamp(min_y, max_y)
+                };
                 return Some([target_x as f32 / ppp, target_y as f32 / ppp]);
             }
         }
