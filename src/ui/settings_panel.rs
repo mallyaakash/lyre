@@ -3790,8 +3790,8 @@ pub fn render_mini_mixer_viewport(
 
     let mut should_close = false;
     let mut tab_next = editor.mini_mixer_tab;
-    let mut pending_app_vol: Vec<(u32, f32)> = Vec::new();
-    let mut pending_app_mute: Vec<(u32, bool)> = Vec::new();
+    let mut pending_app_vol: Vec<(Vec<u32>, f32)> = Vec::new();
+    let mut pending_app_mute: Vec<(Vec<u32>, bool)> = Vec::new();
     let mut pending_ch_vol: Vec<(&'static str, f32)> = Vec::new();
     let mut pending_ch_mute: Vec<(&'static str, bool)> = Vec::new();
 
@@ -3965,7 +3965,7 @@ pub fn render_mini_mixer_viewport(
                 ui.add_space(10.0);
 
                 // ── Scrollable Sliders Area ───────────────────────────────────────
-                let scroll_h = (ui.available_height() - 22.0).max(120.0);
+                let scroll_h = (ui.available_height() - 28.0).max(120.0);
                 ScrollArea::vertical()
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
@@ -4021,7 +4021,7 @@ pub fn render_mini_mixer_viewport(
                                             });
                                         let (new_vol, mute_clicked) = draw_mixer_slider_row(
                                             ui,
-                                            ui.id().with(("app_mix", app.pid)),
+                                            ui.id().with(("app_mix", &app.name)),
                                             &app.name,
                                             app_tex.as_ref(),
                                             MenuIcon::SystemSounds,
@@ -4031,12 +4031,13 @@ pub fn render_mini_mixer_viewport(
                                             app.is_active,
                                             row_accent,
                                             theme,
+                                            false,
                                         );
                                         if let Some(v) = new_vol {
-                                            pending_app_vol.push((app.pid, v));
+                                            pending_app_vol.push((app.pids.clone(), v));
                                         }
                                         if mute_clicked {
-                                            pending_app_mute.push((app.pid, !app.muted));
+                                            pending_app_mute.push((app.pids.clone(), !app.muted));
                                         }
                                     }
                                 }
@@ -4079,6 +4080,7 @@ pub fn render_mini_mixer_viewport(
                                             !ch.muted,
                                             ch_col,
                                             theme,
+                                            true,
                                         );
                                         if let Some(v) = new_vol {
                                             pending_ch_vol.push((ch.role, v));
@@ -4094,7 +4096,7 @@ pub fn render_mini_mixer_viewport(
 
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Drag or scroll any slider · Click speaker to mute · Esc to close")
+                    RichText::new("Drag slider or Shift+Scroll · Click speaker to mute · Esc to close")
                         .size(10.0)
                         .color(sub_col),
                 );
@@ -4122,15 +4124,15 @@ pub fn render_mini_mixer_viewport(
     }
 
     // Apply volume / mute changes immediately with optimistic local state update
-    for (pid, vol) in pending_app_vol {
-        let _ = audio.set_app_session_volume(pid, vol);
-        if let Some(app) = editor.mini_mixer_apps.iter_mut().find(|a| a.pid == pid) {
+    for (pids, vol) in pending_app_vol {
+        let _ = audio.set_app_session_volume(&pids, vol);
+        if let Some(app) = editor.mini_mixer_apps.iter_mut().find(|a| a.pids == pids) {
             app.volume = vol;
         }
     }
-    for (pid, muted) in pending_app_mute {
-        let _ = audio.set_app_session_mute(pid, muted);
-        if let Some(app) = editor.mini_mixer_apps.iter_mut().find(|a| a.pid == pid) {
+    for (pids, muted) in pending_app_mute {
+        let _ = audio.set_app_session_mute(&pids, muted);
+        if let Some(app) = editor.mini_mixer_apps.iter_mut().find(|a| a.pids == pids) {
             app.muted = muted;
         }
     }
@@ -4169,10 +4171,11 @@ fn draw_mixer_slider_row(
     is_active: bool,
     accent: Color32,
     theme: ThemeMode,
+    allow_plain_scroll: bool,
 ) -> (Option<f32>, bool) {
     let row_w = ui.available_width();
     let row_h = 54.0;
-    let (card_rect, card_resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let (card_rect, _card_resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
 
     let (card_bg, card_border, track_bg, text_col, sub_col) = match theme {
         ThemeMode::Dark => (
@@ -4350,10 +4353,26 @@ fn draw_mixer_slider_row(
                 new_vol = Some(snapped);
             }
         }
-    } else if card_resp.hovered() || slider_resp.hovered() {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 1.0 {
-            let delta = if scroll_y > 0.0 { 0.04 } else { -0.04 };
+    } else if slider_resp.hovered() {
+        let (raw_y, raw_x, shift_held) = ui.input(|i| {
+            (
+                i.raw_scroll_delta.y,
+                i.raw_scroll_delta.x,
+                i.modifiers.shift,
+            )
+        });
+        // Inside scrollable lists (`allow_plain_scroll == false`), require Shift+Scroll so
+        // scrolling the list never accidentally changes app volumes as rows pass under the cursor.
+        // Note: on Windows/winit, Shift+Wheel often arrives as horizontal `raw_scroll_delta.x`.
+        let wheel = if shift_held {
+            if raw_y.abs() > 0.5 { raw_y } else { raw_x }
+        } else if allow_plain_scroll {
+            raw_y
+        } else {
+            0.0
+        };
+        if wheel.abs() > 0.5 {
+            let delta = if wheel > 0.0 { 0.04 } else { -0.04 };
             let next = ((volume + delta) * 100.0).round().clamp(0.0, 100.0) / 100.0;
             if (next - volume).abs() >= 0.005 {
                 new_vol = Some(next);

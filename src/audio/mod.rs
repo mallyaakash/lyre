@@ -149,16 +149,16 @@ impl AudioEngine {
         mixer::enumerate_app_audio_sessions(&self.enumerator)
     }
 
-    /// Sets the volume (`0.0..=1.0`) for all audio sessions belonging to `pid`.
-    pub fn set_app_session_volume(&self, pid: u32, volume: f32) -> Result<(), String> {
+    /// Sets the volume (`0.0..=1.0`) for all audio sessions belonging to `pids`.
+    pub fn set_app_session_volume(&self, pids: &[u32], volume: f32) -> Result<(), String> {
         ensure_com_initialized();
-        mixer::set_app_session_volume(&self.enumerator, pid, volume)
+        mixer::set_app_session_volume(&self.enumerator, pids, volume)
     }
 
-    /// Sets the mute state for all audio sessions belonging to `pid`.
-    pub fn set_app_session_mute(&self, pid: u32, muted: bool) -> Result<(), String> {
+    /// Sets the mute state for all audio sessions belonging to `pids`.
+    pub fn set_app_session_mute(&self, pids: &[u32], muted: bool) -> Result<(), String> {
         ensure_com_initialized();
-        mixer::set_app_session_mute(&self.enumerator, pid, muted)
+        mixer::set_app_session_mute(&self.enumerator, pids, muted)
     }
 
     /// Queries SteelSeries Sonar Classic channel volumes (`Master`, `Game`, `Media`, `Aux`, `Mic`).

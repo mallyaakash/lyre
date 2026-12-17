@@ -26,9 +26,10 @@ use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 /// A single Windows application audio session displayed in Lyre's Mini Mixer.
+/// Multi-process apps (e.g. Discord, Steam) are merged into one row with all their `pids`.
 #[derive(Debug, Clone)]
 pub struct AppAudioSession {
-    pub pid: u32,
+    pub pids: Vec<u32>,
     pub name: String,
     pub exe_path: Option<String>,
     pub volume: f32,
@@ -38,9 +39,10 @@ pub struct AppAudioSession {
 }
 
 /// Enumerates non-expired Windows audio sessions across all active Render endpoints,
-/// grouped and deduplicated by PID (so apps with multiple streams appear once cleanly).
+/// grouped and deduplicated by application (so multi-process apps like Discord or Steam
+/// appear once cleanly and control all of their audio subprocesses together).
 pub fn enumerate_app_audio_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AppAudioSession> {
-    let mut by_pid: HashMap<u32, AppAudioSession> = HashMap::new();
+    let mut by_app: HashMap<String, AppAudioSession> = HashMap::new();
 
     unsafe {
         let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
@@ -119,9 +121,18 @@ pub fn enumerate_app_audio_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<App
                     continue;
                 }
 
-                by_pid
-                    .entry(pid)
+                let group_key = if is_system_sounds || pid == 0 {
+                    "__system_sounds__".to_string()
+                } else {
+                    lower
+                };
+
+                by_app
+                    .entry(group_key)
                     .and_modify(|existing| {
+                        if !existing.pids.contains(&pid) {
+                            existing.pids.push(pid);
+                        }
                         existing.is_active |= is_active;
                         if peak > existing.peak {
                             existing.peak = peak;
@@ -135,7 +146,7 @@ pub fn enumerate_app_audio_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<App
                         }
                     })
                     .or_insert(AppAudioSession {
-                        pid,
+                        pids: vec![pid],
                         name,
                         exe_path,
                         volume,
@@ -147,43 +158,45 @@ pub fn enumerate_app_audio_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<App
         }
     }
 
-    let mut list: Vec<AppAudioSession> = by_pid.into_values().collect();
+    let mut list: Vec<AppAudioSession> = by_app.into_values().collect();
     list.sort_by(|a, b| {
+        let a_sys = a.pids.first().copied() == Some(0);
+        let b_sys = b.pids.first().copied() == Some(0);
         b.is_active
             .cmp(&a.is_active)
-            .then_with(|| (a.pid == 0).cmp(&(b.pid == 0))) // keep System Sounds near the bottom
+            .then_with(|| a_sys.cmp(&b_sys)) // keep System Sounds near the bottom
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     list
 }
 
-/// Sets the master volume (`0.0..=1.0`) for all audio sessions belonging to `target_pid` across
+/// Sets the master volume (`0.0..=1.0`) for all audio sessions belonging to `target_pids` across
 /// all active Render endpoints.
 pub fn set_app_session_volume(
     enumerator: &IMMDeviceEnumerator,
-    target_pid: u32,
+    target_pids: &[u32],
     volume: f32,
 ) -> Result<(), String> {
     let clamped = volume.clamp(0.0, 1.0);
-    for_each_pid_session(enumerator, target_pid, |vol| unsafe {
+    for_each_pid_session(enumerator, target_pids, |vol| unsafe {
         let _ = vol.SetMasterVolume(clamped, std::ptr::null());
     });
     Ok(())
 }
 
-/// Sets the mute state for all audio sessions belonging to `target_pid` across all active Render endpoints.
+/// Sets the mute state for all audio sessions belonging to `target_pids` across all active Render endpoints.
 pub fn set_app_session_mute(
     enumerator: &IMMDeviceEnumerator,
-    target_pid: u32,
+    target_pids: &[u32],
     muted: bool,
 ) -> Result<(), String> {
-    for_each_pid_session(enumerator, target_pid, |vol| unsafe {
+    for_each_pid_session(enumerator, target_pids, |vol| unsafe {
         let _ = vol.SetMute(muted, std::ptr::null());
     });
     Ok(())
 }
 
-fn for_each_pid_session<F>(enumerator: &IMMDeviceEnumerator, target_pid: u32, mut f: F)
+fn for_each_pid_session<F>(enumerator: &IMMDeviceEnumerator, target_pids: &[u32], mut f: F)
 where
     F: FnMut(&ISimpleAudioVolume),
 {
@@ -216,7 +229,7 @@ where
                 } else {
                     ctrl2.GetProcessId().unwrap_or(0)
                 };
-                if pid == target_pid {
+                if target_pids.contains(&pid) {
                     if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
                         f(&vol);
                     }
@@ -403,10 +416,11 @@ mod tests {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .expect("MMDeviceEnumerator");
             let sessions = enumerate_app_audio_sessions(&enumerator);
+            let mut seen_names = std::collections::HashSet::new();
             for s in &sessions {
                 println!(
-                    "  Session: pid={} name='{}' active={} vol={:.0}% muted={} icon={}",
-                    s.pid,
+                    "  Session: pids={:?} name='{}' active={} vol={:.0}% muted={} icon={}",
+                    s.pids,
                     s.name,
                     s.is_active,
                     s.volume * 100.0,
@@ -414,6 +428,12 @@ mod tests {
                     s.exe_path.is_some()
                 );
                 assert!(!s.name.is_empty());
+                assert!(!s.pids.is_empty());
+                assert!(
+                    seen_names.insert(s.name.to_lowercase()),
+                    "Duplicate app entry found: {}",
+                    s.name
+                );
             }
         }
     }
