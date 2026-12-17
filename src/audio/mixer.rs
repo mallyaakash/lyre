@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 
 use windows::core::{Interface, HSTRING, PWSTR};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, S_OK};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS,
@@ -72,7 +72,9 @@ pub fn enumerate_app_audio_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<App
                 let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                     continue;
                 };
-                let is_system_sounds = ctrl2.IsSystemSoundsSession().is_ok();
+                // IsSystemSoundsSession returns S_OK (0) for System Sounds and S_FALSE (1) for
+                // normal apps. Both have HRESULT >= 0, so `.is_ok()` is true for EVERY session!
+                let is_system_sounds = ctrl2.IsSystemSoundsSession() == S_OK;
                 let pid = if is_system_sounds {
                     0
                 } else {
@@ -208,7 +210,7 @@ where
                 let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                     continue;
                 };
-                let is_sys = ctrl2.IsSystemSoundsSession().is_ok();
+                let is_sys = ctrl2.IsSystemSoundsSession() == S_OK;
                 let pid = if is_sys {
                     0
                 } else {
@@ -362,11 +364,56 @@ fn beautify_process_name(raw: &str) -> String {
         "vlc" => "VLC".to_string(),
         "steamwebhelper" | "steam" => "Steam".to_string(),
         "obs64" | "obs32" => "OBS Studio".to_string(),
+        "whatsapp.root" | "whatsapp" => "WhatsApp".to_string(),
+        "dota2" => "Dota 2".to_string(),
+        "msedgewebview2" => "Edge WebView2".to_string(),
+        "steelseriesggclient" => "SteelSeries GG".to_string(),
         _ => {
             let mut chars = raw.chars();
             match chars.next() {
                 None => raw.to_string(),
                 Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::S_FALSE;
+    use windows::Win32::Media::Audio::MMDeviceEnumerator;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    #[test]
+    fn system_sounds_hresult_check_distinguishes_s_ok_from_s_false() {
+        assert!(S_OK == S_OK);
+        assert!(S_FALSE != S_OK);
+        // Confirm why `.is_ok()` was a bug: S_FALSE is a non-negative HRESULT.
+        assert!(S_FALSE.is_ok());
+    }
+
+    #[test]
+    fn enumerate_app_audio_sessions_returns_valid_entries() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .expect("MMDeviceEnumerator");
+            let sessions = enumerate_app_audio_sessions(&enumerator);
+            for s in &sessions {
+                println!(
+                    "  Session: pid={} name='{}' active={} vol={:.0}% muted={} icon={}",
+                    s.pid,
+                    s.name,
+                    s.is_active,
+                    s.volume * 100.0,
+                    s.muted,
+                    s.exe_path.is_some()
+                );
+                assert!(!s.name.is_empty());
             }
         }
     }
